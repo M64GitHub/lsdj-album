@@ -1,8 +1,11 @@
 // gbshot: run a Game Boy ROM headless (Gambatte, DMG mode), save screenshots, print audio level.
 // Part of lsdj-album. Links the Gambatte core from the lsdpack submodule (GPL-2.0).
 // SPDX-License-Identifier: GPL-2.0-or-later
-// usage: gbshot rom.gb outdir total_frames shot1,shot2,... [BUTTON:frame ...]
+// usage: gbshot rom.gb outdir total_frames shot1,shot2,... [BUTTON:frame ...] [--raw=FILE] [--wav=FILE]
 //   e.g. gbshot x.gb out 1200 60,600 A:300 B:900   (button held for 6 frames)
+//   --raw=FILE  every frame as raw RGB24 160x144 (59.7275 fps), e.g. for ffmpeg
+//   --wav=FILE  the Game Boy's audio as 48 kHz 16-bit stereo WAV
+//   shots may be "-" for none
 #include "gambatte.h"
 #include <zlib.h>
 #include <cmath>
@@ -57,10 +60,15 @@ int main(int argc, char** argv) {
     mkdir(outdir.c_str(), 0755);  // ok if it exists
     long total = atol(argv[3]);
     std::vector<long> shots;
-    for (char* s = strtok(argv[4], ","); s; s = strtok(nullptr, ",")) shots.push_back(atol(s));
+    if (strcmp(argv[4], "-") != 0)
+        for (char* s = strtok(argv[4], ","); s; s = strtok(nullptr, ",")) shots.push_back(atol(s));
     struct Ev { unsigned btn; long frame; }; std::vector<Ev> evs;
+    FILE* raw = nullptr; FILE* wav = nullptr;
     for (int i = 5; i < argc; ++i) {
-        std::string a = argv[i]; size_t c = a.find(':');
+        std::string a = argv[i];
+        if (a.rfind("--raw=", 0) == 0) { raw = fopen(a.c_str() + 6, "wb"); continue; }
+        if (a.rfind("--wav=", 0) == 0) { wav = fopen(a.c_str() + 6, "wb"); fwrite(std::string(44, '\0').data(), 1, 44, wav); continue; }
+        size_t c = a.find(':');
         std::string b = a.substr(0, c); long fr = atol(a.c_str() + c + 1);
         unsigned m = b == "A" ? 1 : b == "B" ? 2 : b == "SELECT" ? 4 : b == "START" ? 8 :
                      b == "RIGHT" ? 16 : b == "LEFT" ? 32 : b == "UP" ? 64 : b == "DOWN" ? 128 : 0;
@@ -71,11 +79,15 @@ int main(int argc, char** argv) {
     gb.setInputGetter(&pad); gb.setWriteHandler(noop_write); gb.setLcdHandler(noop_lcd);
     if (gb.load(argv[1], gambatte::GB::FORCE_DMG)) { fprintf(stderr, "load failed\n"); return 1; }
     const unsigned long pal[4] = {0xE0F8D0, 0x88C070, 0x346856, 0x081820};  // DMG-ish greens
-    for (int i = 0; i < 4; ++i) gb.setDmgPaletteColor(0, i, pal[i]);
+    for (int p = 0; p < 3; ++p)  // background, sprite palette 0, sprite palette 1
+        for (int i = 0; i < 4; ++i) gb.setDmgPaletteColor(p, i, pal[i]);
 
     std::vector<gambatte::uint_least32_t> video(160 * 144, 0), audio(35112 + 2064);
     long frame = 0; unsigned long long sampleClock = 0; size_t shotIdx = 0;
     double sum2 = 0; long cnt = 0; int second = 0; long lcdFrames = 0;
+    // audio resampling 2097152 Hz -> 48000 Hz (box filter, good enough for previews/sync)
+    unsigned long long inPos = 0, outPos = 0; double accL = 0, accR = 0; long accN = 0;
+    std::vector<short> wavOut;
     while (frame < total) {
         pad.state = 0;
         for (auto& e : evs) if (frame >= e.frame && frame < e.frame + 6) pad.state |= e.btn;
@@ -86,11 +98,26 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < samples; ++i) {
             double l = pcm[2 * i], rr = pcm[2 * i + 1];
             sum2 += (l * l + rr * rr) / 2; ++cnt;
+            if (wav) {
+                accL += l; accR += rr; ++accN; ++inPos;
+                if (inPos * 48000 / 2097152 != outPos) {
+                    wavOut.push_back((short)(accL / accN)); wavOut.push_back((short)(accR / accN));
+                    accL = accR = 0; accN = 0; ++outPos;
+                }
+            }
         }
+        if (wav && !wavOut.empty()) { fwrite(wavOut.data(), 2, wavOut.size(), wav); wavOut.clear(); }
         sampleClock += samples;
         long newFrame = sampleClock / 35112;
         while (frame < newFrame) {
             ++frame;
+            if (raw) {
+                for (int p = 0; p < 160 * 144; ++p) {
+                    unsigned v = video[p];
+                    unsigned char rgb[3] = {(unsigned char)(v >> 16), (unsigned char)(v >> 8), (unsigned char)v};
+                    fwrite(rgb, 1, 3, raw);
+                }
+            }
             if (shotIdx < shots.size() && frame == shots[shotIdx]) {
                 char name[64]; snprintf(name, sizeof name, "/f%05ld.png", frame);
                 write_png(outdir + name, video.data(), 3); ++shotIdx;
@@ -100,6 +127,14 @@ int main(int argc, char** argv) {
                 sum2 = 0; cnt = 0;
             }
         }
+    }
+    if (raw) fclose(raw);
+    if (wav) {
+        unsigned bytes = outPos * 4;
+        unsigned char h[44] = {'R','I','F','F'}; auto le = [&](int o, unsigned v, int n) { for (int k = 0; k < n; ++k) h[o + k] = (v >> (8 * k)) & 255; };
+        le(4, 36 + bytes, 4); memcpy(h + 8, "WAVEfmt ", 8); le(16, 16, 4); le(20, 1, 2); le(22, 2, 2);
+        le(24, 48000, 4); le(28, 48000 * 4, 4); le(32, 4, 2); le(34, 16, 2); memcpy(h + 36, "data", 4); le(40, bytes, 4);
+        fseek(wav, 0, SEEK_SET); fwrite(h, 1, 44, wav); fclose(wav);
     }
     printf("frames=%ld lcd_frames=%ld\n", frame, lcdFrames);
     return 0;
