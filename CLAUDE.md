@@ -2,15 +2,17 @@
 
 LSDj save → Game Boy album ROM (DMG, MBC5) with logo, song names and five visualizer scenes.
 Assembly for RGBDS 1.0, helper scripts in Python 3 (stdlib only), lsdpack as a submodule.
-User-facing docs: README.md. License GPL-2.0-or-later (player.s derives from lsdpack).
+User-facing docs: README.md. License GPL-2.0-or-later (like lsdpack, whose recorder we use).
+The timed player, problem and solution down to the asm: docs/timed-player.md. Local A/B material
+and notes: `abtest/` (git-ignored, may hold other people's songs).
 
 ## Build and test
 
     make                      # needs SAVE or SAVES (config.mk has the owner's settings)
-    make CONFIG=config-lukhash.mk   # the LukHash gift album: ROM = stock LSDj 9.4.2, SAVES
+    make CONFIG=config-other.mk     # another album's settings (config*.mk are git-ignored)
     make gbshot && make demo  # headless: docs/screenshot.png + docs/demo.gif (scene tour)
     make prof                 # CPU time per routine in each scene (idle = MainLoop)
-    make ticks                # music ticks per scene: lost must be 0 (tools/gbshot/ticks.py)
+    make timing               # each scene: ROM's writes vs LSDj's log: all identical, no drift
     make DEBUG=1              # CPU load on the name line: C(ommon) S(cene) M(usic) ticks, L(ate)
 
 Always look at a change before reporting it: run the ROM headless with gbshot and read
@@ -21,7 +23,7 @@ a fade takes ~30 frames):
     python3 -I tools/gbshot/montage.py OUT/sheet.png 3 OUT/f00120.png ...
 
 `rgbasm -Wall` must stay warning-free. After a scene change, `make prof`: every scene should keep
-~25% idle with busy songs (LukHash's SID conversions are busier than typical LSDj songs), or frames
+~25% idle with busy songs (songs converted from SID tunes are busier than typical LSDj songs), or frames
 get dropped (the table buffers just repeat a frame, visible as a hitch in scrolling). A crash
 (white screen, frozen audio): `GBPROF_TRACE=1 tools/gbshot/gbprof rom N 0 0` prints the last
 4096 PCs before the first jump below $0040. Never commit LSDj ROMs, saves, built ROMs or
@@ -29,13 +31,23 @@ get dropped (the table buffers just repeat a frame, visible as a hitch in scroll
 
 ## Architecture
 
-- `lsdpack -d -t` (Makefile) records on an emulated DMG with one tick per timer interrupt;
-  LSDj 9.x ticks at 360.2 Hz there. Without `-t` recordings have zero ticks.
-- `player.s`: lsdpack's player + `VizOnWrite` hooks + auto-advance (`.handle_song_stop`).
-  `LsdjTick` runs in the timer ISR (`main.s`, TMA 256-182 = 360.1 Hz, at $50 inline) with
-  interrupts ON (timer masked in IE) so the raster ISR is never delayed. It switches ROM banks;
-  the timer ISR restores `hUiBank` afterwards, so the main loop may use the UI's ROMX banks
-  (`UI_BANK` macro: tables bank normally, gfx bank while loading). ISR code/data: ROM0 only.
+- Recording: `lsdpack -r -d -t` (Makefile, `work/NAME/raw/songs-N.txt`) logs every sound register
+  write LSDj makes with its CPU cycle (4194304 Hz) on an emulated DMG. `tools/timedpack.py` packs
+  the logs (`work/NAME/songs.asm`): blocks (gaps < 200 cycles, written back to back), groups (blocks
+  < 1024 cycles apart: one timer IRQ, `WAIT n` between blocks), due times in 64-cycle steps, empty
+  groups across gaps > 255 steps. Tokens: `$80+n` n writes, `$00 d` end of group (next in d steps),
+  `$01` next bank, `$02` end of song, `$03` LSDj wave reload (wave stored once), `$04 n` wait until
+  TIMA >= n, `$05 reg n vals` burst to one register. `SongLocations` table (ROM0).
+- `timedplay.s` (`-D TP_ALBUM` in the album; `tools/timedtest.s` is the bare test ROM without it):
+  `TpTick` runs in the timer ISR (`main.s`, at $50 inline) with interrupts ON (timer masked in
+  IE). Scheduler: TMA = 0, TIMA = steps since the current group was due; after a group,
+  `TIMA -= steps to the next` (overflows when it's due; no carry = overdue: play it now). It
+  switches ROM banks; the timer ISR restores `hUiBank` afterwards, so the main loop may use the
+  UI's ROMX banks (`UI_BANK` macro: tables bank normally, gfx bank while loading). ISR code/data:
+  ROM0 only. Song end: next song (`TpStartSong`), the UI sees `Song` change.
+- Visualizer: `TpTick` queues each non-empty group's start (`TpVizQ`, 64 entries); the main loop
+  calls `TpVizUpdate` once per frame, which replays the queued groups into `VizOnWrite`/`VizBurst`
+  (`viz.s`). The music never waits for the visualizer (it used to: backlogs, lost overflows).
 - Raster engine (`main.s`): per scanline SCX/SCY/BGP/LCDC from 4 page-aligned tables, two
   buffers at $D000/$D400 (`T_SCX..T_LCDC` page offsets). Scenes write the back buffer; the VBlank
   ISR swaps when `hReady` is set (main loop waits for it to clear). The STAT ISR (mode-0 HBlank,
@@ -67,10 +79,19 @@ get dropped (the table buffers just repeat a frame, visible as a hitch in scroll
 - `VizRegs` is 256-byte aligned and indexed by register low byte ($10-$3F); `VizNewNote`
   must directly follow `VizVol` (VizOnWrite adds 4). `VizKind` (ROM0, aligned) marks the
   registers VizOnWrite analyses (1 = NRx2, 2 = NRx4 with trigger); the rest are just stored.
-- `VizOnWrite` preserves bc, de, hl: sample_start/next keep NR25 in e, LsdjTick keeps the
-  last command byte in b and the stream pointer in hl.
+- `VizOnWrite` preserves bc, de, hl (`TpVizGroup` keeps the count in b and the stream in hl).
 - UI reads/writes of `VizVol`/`VizNewNote` happen in the VBlank ISR (`LevelsVBlank`), skipped
-  while `hInTick` (VBlank nested inside the player).
+  while `hInTick` > 0. It is a count: the timer ISR and the main loop's `TpVizUpdate` both
+  increment/decrement it (a set/clear would let the nested one end the other's protection).
+- `TpVizUpdate` sets `hUiBank` before every bank switch (a timer IRQ in between puts back that
+  bank) and restores the UI's bank at the end. `TpPlaySong` resets the queue (RAM is random at
+  power-on: garbage entries walked cartridge RAM as tokens, 5x the VizOnWrite calls); the song
+  change inside `TpTick` uses `TpStartSong`, which must not touch the queue.
+- TIMA is rewritten only right after it stepped (`.sync`, interrupts off, <= ~30 M-cycles): a
+  step between the read and the write is lost, and every later group with it (drift). A loop that
+  lets IRQs in between two TIMA reads phase-locks with the STAT IRQ (7.125 steps per line) and
+  can take thousands of cycles. TpTick must stay short (no VizOnWrite in the ISR): a backlog
+  >= 256 steps makes TIMA wrap, the second overflow is lost (16384-cycle jumps in `make timing`).
 - IE is changed read-modify-write only (timer ISR masks itself, StatStop masks STAT, VBlank
   unmasks). Every STAT write is followed by clearing IF bit 1 (DMG requests an IRQ on writes).
 - `hStatISR`'s first 3 bytes are either `ld l,a / ld h,page` or `jp StatLyc`; write all three,
@@ -80,13 +101,12 @@ get dropped (the table buffers just repeat a frame, visible as a hitch in scroll
 - `LogoY` ≤ 0 (the logo may move down, not up: up shows the name row's top in lines 56-63).
   Logo effects only touch lines 0-63; line 64+ belongs to the scene.
 - Values on lines inside a paused run must equal the run's first line (scenes write them anyway).
-- Music ticks must never be lost (`make ticks`; the old player lost 5/s on Bootloader = audible
-  underruns and drift against LSDj). Rules that keep it so: IF is never read-modify-written
-  blindly (`DROP_STAT_IRQ` lets a due TIMA overflow happen first, or its request is wiped);
-  repeated register writes in one tick go through `.burst` (tight write loop, then `VizBurst`,
-  which knows LSDj's `09 11 18` = volume − 1 step); the VBlank ISR keeps interrupts off only for
-  swap, line 0, STAT setup and OAM DMA; VRAM copies open `VBLANK_WINDOW`s between rows and give
-  up (dirty again) when VBlank is over; `LevelsVBlank` blocks one channel at a time.
+- No timer overflow may be lost (`make timing`: drift must stay ~0, writes all identical).
+  Rules that keep it so: IF is never read-modify-written blindly (`DROP_STAT_IRQ` lets a due
+  TIMA overflow happen first, or its request is wiped); the VBlank ISR keeps interrupts off only
+  for swap, line 0, STAT setup and OAM DMA; VRAM copies open `VBLANK_WINDOW`s between rows and
+  give up (dirty again) when VBlank is over; `LevelsVBlank` blocks one channel at a time. Raster
+  scenes still delay groups (scene 5: a few % > 2000 cycles, at LY 16-63 and 112-153).
 - The VBlank ISR sets line 0's registers every frame, also when it doesn't swap (late frame):
   the raster may have stopped early with other values (CRACKTRO showed scroller tiles on line 0).
 - Song count is link-time: `NUM_SONGS` = (SongLocationsEnd − SongLocations) / 4, and an
@@ -102,8 +122,19 @@ get dropped (the table buffers just repeat a frame, visible as a hitch in scroll
   `08` = +1 (lsdpack's AMP_DEC rule does not catch them with `-d`). VizOnWrite applies the
   zombie rules: old pace 0 → +1, else old dir down → +2; dir flip → 16−v; & 15.
 - lsdpack's emulator writes the .sav back on exit → the Makefile always works on copies.
-- Bumping the lsdpack submodule rebuilds lsdpack and re-records the songs (songs.s depends on
-  the binary, the binary on lsdpack's sources). Verify recordings per song, not just song 1:
+- LSDj 9.x wave reload: NR51 mute, NR30=0, 16 wave bytes, NR30=$80, NR33=$E0, NR34=$87 (trigger at a
+  dummy high pitch), NR51, then the real NR33/NR34 ~68 cycles after the trigger. timedpack's
+  `$03` command replays exactly that (48 cycles; the lsdpack fork's player.s too). Any other order
+  restarts the waveform out of phase: inaudible alone, but a pulse channel playing the same note
+  turns it into an audible "error" (a PU2 + WAV unison bass).
+- lsdpack's format loses the within-tick timing of writes (LSDj writes PU1 at a fixed point of its
+  tick, PU2/NOI/WAV at varying points) and the tick rate (it follows the tempo: a test song on 9.4.2
+  = 11704 cycles = 182.875 timer steps, 358.37 Hz). Square channels keep their duty position
+  across triggers, so unisons drift in phase. That's why lsdj-album plays the raw log instead.
+- Measuring audio: compare loudness contours (10 ms) with alignment found in <= 1 ms steps; 20 ms
+  steps once turned 0.974 into 0.76. Sample-by-sample diffs are useless (channel phases differ).
+- Bumping the lsdpack submodule rebuilds lsdpack and re-records the songs (raw/songs.stamp depends
+  on the binary, the binary on lsdpack's sources). Verify recordings per song, not just song 1:
   lsdpack once dropped song 2's first NR10 write (register state carried across songs).
 - LSDj 9.x command ids are alphabetical incl. B: H = 8 (not 7 as in older docs/libs).
   `tools/lsdj_song_info.py` finds HFF in phrases and tables with that.

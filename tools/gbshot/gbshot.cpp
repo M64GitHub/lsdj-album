@@ -1,10 +1,12 @@
 // gbshot: run a Game Boy ROM headless (Gambatte, DMG mode), save screenshots, print audio level.
 // Part of lsdj-album. Links the Gambatte core from the lsdpack submodule (GPL-2.0).
 // SPDX-License-Identifier: GPL-2.0-or-later
-// usage: gbshot rom.gb outdir total_frames shot1,shot2,... [BUTTON:frame ...] [--raw=FILE] [--wav=FILE]
+// usage: gbshot rom.gb outdir total_frames shot1,shot2,... [BUTTON:frame ...] [--raw=FILE] [--wav=FILE] [--writes=FILE]
 //   e.g. gbshot x.gb out 1200 60,600 A:300 B:900   (button held for 6 frames)
 //   --raw=FILE  every frame as raw RGB24 160x144 (59.7275 fps), e.g. for ffmpeg
 //   --wav=FILE  the Game Boy's audio as 48 kHz 16-bit stereo WAV
+//   --writes=FILE  every sound register write: "cycle ffRR=VV" (cycle at 4194304 Hz),
+//               for tools/gbshot/timing.py (the emulator also reports NR52-off clears)
 //   shots may be "-" for none
 #include "gambatte.h"
 #include <zlib.h>
@@ -17,7 +19,11 @@
 #include <vector>
 
 unsigned g_tick_irq_address = 0;  // lsdpack hook: never matches an IRQ vector here
-static void noop_write(char, char, unsigned long) {}
+static FILE* writes = nullptr;
+static void on_write(char addr, char data, unsigned long cycle) {
+    unsigned a = (unsigned char)addr;
+    if (writes && a >= 0x10 && a <= 0x3f) fprintf(writes, "%lu ff%02x=%02x\n", cycle, a, (unsigned char)data);
+}
 static void noop_lcd() {}
 
 struct Pad : gambatte::InputGetter {
@@ -68,6 +74,7 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a.rfind("--raw=", 0) == 0) { raw = fopen(a.c_str() + 6, "wb"); continue; }
         if (a.rfind("--wav=", 0) == 0) { wav = fopen(a.c_str() + 6, "wb"); fwrite(std::string(44, '\0').data(), 1, 44, wav); continue; }
+        if (a.rfind("--writes=", 0) == 0) { writes = fopen(a.c_str() + 9, "w"); continue; }
         size_t c = a.find(':');
         std::string b = a.substr(0, c); long fr = atol(a.c_str() + c + 1);
         unsigned m = b == "A" ? 1 : b == "B" ? 2 : b == "SELECT" ? 4 : b == "START" ? 8 :
@@ -76,7 +83,7 @@ int main(int argc, char** argv) {
     }
 
     gambatte::GB gb; Pad pad;
-    gb.setInputGetter(&pad); gb.setWriteHandler(noop_write); gb.setLcdHandler(noop_lcd);
+    gb.setInputGetter(&pad); gb.setWriteHandler(on_write); gb.setLcdHandler(noop_lcd);
     if (gb.load(argv[1], gambatte::GB::FORCE_DMG)) { fprintf(stderr, "load failed\n"); return 1; }
     const unsigned long pal[4] = {0xE0F8D0, 0x88C070, 0x346856, 0x081820};  // DMG-ish greens
     for (int p = 0; p < 3; ++p)  // background, sprite palette 0, sprite palette 1
@@ -129,6 +136,7 @@ int main(int argc, char** argv) {
         }
     }
     if (raw) fclose(raw);
+    if (writes) fclose(writes);
     if (wav) {
         unsigned bytes = outPos * 4;
         unsigned char h[44] = {'R','I','F','F'}; auto le = [&](int o, unsigned v, int n) { for (int k = 0; k < n; ++k) h[o + k] = (v >> (8 * k)) & 255; };

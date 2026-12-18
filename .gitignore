@@ -14,3 +14,6 @@ tools/gbshot/gbprof
 
 # local settings (config.mk, config-<album>.mk)
 config*.mk
+
+# A/B listening material (holds other people's songs): local only, never in git
+abtest/

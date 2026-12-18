@@ -9,7 +9,7 @@ prof = [(int(a, 16), int(b)) for a, b in (l.split() for l in open(sys.argv[1]))]
 frames, top = int(sys.argv[3]), int(sys.argv[4]) if len(sys.argv) > 4 else 25
 syms = []
 for l in open(sys.argv[2]):
-    if l.startswith(";") or not l.strip(): continue
+    if l.startswith(";") or ":" not in l.split()[0]: continue   # comments, constants
     loc, name = l.split(); bank, addr = loc.split(":"); a = int(addr, 16)
     if "." not in name and (int(bank, 16) == 0 and a < 0x4000 or a >= 0xFF80): syms.append((a, name))
 syms.sort(); keys = [a for a, _ in syms]

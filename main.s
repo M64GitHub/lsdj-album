@@ -73,13 +73,14 @@ TimerISR:
     and ~IEF_TIMER
     ldh [rIE],a
     ei
-    ld  a,1
+    ldh a,[hInTick]             ; (a count: TpVizUpdate in the main loop sets it too)
+    inc a
     ldh [hInTick],a
     IF DEBUG_CPU
         ldh a,[rDIV]
         ldh [hDbgT0],a
     ENDC
-    call LsdjTick
+    call TpTick
     IF DEBUG_CPU
         push hl
         ldh a,[rDIV]
@@ -94,6 +95,8 @@ TimerISR:
     ld  [$2000],a
     xor a
     ld  [$3000],a
+    ldh a,[hInTick]
+    dec a
     ldh [hInTick],a
     di                          ; (IE: read-modify-write)
     ldh a,[rIE]
@@ -212,7 +215,7 @@ Start:
     ld  a,$FF
     ld  [ShownSong],a
     xor a
-    call LsdjPlaySong
+    call TpPlaySong
     call CheckSongChange
     call CopyName
 
@@ -232,12 +235,7 @@ Start:
     ld  a,ST_IN
     ld  [SceneState],a
 
-    ; music timer: 65536 Hz / 182 = 360.1 Hz (LSDj 9.x on DMG ticks at 360.2 Hz)
-    ld  a,256 - 182
-    ldh [rTMA],a
-    ldh [rTIMA],a
-    ld  a,%110                  ; timer on, 65536 Hz
-    ldh [rTAC],a
+    ; (the music timer: TpPlaySong in timedplay.s set it up)
 
     ld  a,STAT_HBLANK           ; STAT interrupt at the start of HBlank
     ldh [rSTAT],a
@@ -277,6 +275,13 @@ MainLoop:
     ENDC
     call ReadInput
     call CheckSongChange
+    ldh a,[hInTick]             ; the visualizer catches up with the music
+    inc a                       ; (VizVol may be half-written: no LevelsVBlank)
+    ldh [hInTick],a
+    call TpVizUpdate
+    ldh a,[hInTick]
+    dec a
+    ldh [hInTick],a
     call UpdateLevels
     call SceneControl
     IF DEBUG_CPU
@@ -775,7 +780,7 @@ ReadInput:
     jr  c,.play
     xor a
 .play
-    call LsdjPlaySong
+    call TpPlaySong
     ei
     ret
 
@@ -1402,7 +1407,7 @@ hReady::     ds 1               ; main loop: back buffer complete
 hFront::     ds 1               ; high byte of the shown raster buffer
 hBack::      ds 1               ; ... and of the one being drawn
 hUiBank::    ds 1               ; ROM bank the UI uses
-hInTick:     ds 1               ; the player is running
+hInTick:     ds 1               ; > 0: the player or TpVizUpdate is running
 hVbl:        ds 1               ; +1 per VBlank
 IF DEBUG_CPU
 hDbgT0:      ds 1

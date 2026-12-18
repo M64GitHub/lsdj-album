@@ -2,13 +2,19 @@
 
 Turn your [LSDj](https://www.littlesounddj.com) songs into a stand-alone **Game Boy album ROM**:
 your logo, your song names, five demoscene-style visualizers, and your songs playing exactly as
-LSDj plays them, on a real Game Boy, a flash cart or an emulator.
+LSDj plays them, on a real Game Boy, a flash cart or an emulator. Its own **timed player** writes
+every sound register when LSDj wrote it, to 64 CPU cycles.
 
 ![lsdj-album running on a DMG (emulated)](docs/demo.gif)
 
-- **The real LSDj sound.** Songs are recorded from LSDj itself with
-  [lsdpack](https://github.com/M64GitHub/lsdpack) and replayed register write by register write.
-- **Works with current LSDj.** Tested with LSDj 9.3.9. This needed fixes in lsdpack, see below.
+- **The real LSDj sound, to the cycle.** Songs are recorded from LSDj itself with
+  [lsdpack](https://github.com/M64GitHub/lsdpack), and a player written for lsdj-album replays
+  every sound register write at the time LSDj made it, to 64 CPU cycles (15 µs). Step-based
+  replays write a whole LSDj sound-engine step at once and lose where in the step each channel
+  was written; you hear that when two channels play the same note. Checked write by write against
+  LSDj itself: [docs/timed-player.md](docs/timed-player.md) has the problem, the solution down to
+  the assembly, and the measurements.
+- **Works with current LSDj.** Tested with LSDj 9.3.9 and 9.4.2. This needed fixes in lsdpack, see below.
 - **Your logo.** Any small PNG is scaled up and converted to Game Boy tiles.
 - **Five scenes that follow the music**, switched live with B: LED meters and waveform, a big
   mirrored oscilloscope, a pitch spectrum with a water reflection, a synthwave sunset, and a
@@ -129,28 +135,37 @@ multiple) looks best: scaling down blurs edges into the in-between shades.
 ## On a real Game Boy
 
 The ROM is an MBC5 cartridge image (no save RAM); its size depends on the songs, about
-1.5 KB per second of music, plus about 32 KB for the scenes. It is a DMG ROM; Game Boy Color and Advance run it in DMG mode. Songs are recorded on an emulated DMG, so they sound like on a DMG.
+2.5 KB per second of music, plus about 32 KB for the scenes. It is a DMG ROM; Game Boy Color and Advance run it in DMG mode. Songs are recorded on an emulated DMG, so they sound like on a DMG.
 Flash it with your cartridge's tool.
 
 ## How it works
 
 1. **Recording.** lsdpack runs LSDj in an emulator ([Gambatte](https://github.com/sinamas/gambatte)),
    loads each song through LSDj's menus, presses START and logs every write to the sound
-   registers, plus a marker for each step of LSDj's sound engine. The log is packed into ROM
-   banks as assembly source.
-2. **Playback.** `player.s` (lsdpack's player) replays one step per timer interrupt, 360 times
-   per second, the same rate as LSDj on a DMG. LSDj's soft envelopes change a volume by writing
-   the same register many times in one step (up to 45 writes for a fade); the player writes such
-   bursts in one tight loop like LSDj does, so a step never takes longer than its 2.8 ms.
+   registers with the CPU cycle it happened at (`lsdpack -r`). `tools/timedpack.py` packs the
+   logs into ROM banks: writes close together form a group, LSDj's wave reload (16 bytes of
+   waveform, then a trigger at a dummy pitch and the real pitch right after) is one command with
+   each waveform stored once, and runs of soft-envelope writes are bursts.
+2. **Playback.** `timedplay.s` writes each group when LSDj wrote it, to one timer step (64
+   cycles). The timer is a one-shot scheduler: TIMA counts steps since the current group was due,
+   and after a group it is set to overflow exactly when the next one is due (or, if the player is
+   late, the next group plays at once). Lateness never adds up, and LSDj's tempo comes along for
+   free (its timer rate follows the song's tempo). Why the times matter: LSDj writes its four
+   channels at different points of its 2.8 ms sound-engine step, a pulse channel keeps its phase
+   across notes, and when two channels play the same note (a SID-style unison bass, say) their
+   phase relation is the sound. A player that writes everything at the start of each step makes
+   that relation jump. The whole story: [docs/timed-player.md](docs/timed-player.md).
 3. **Screen.** `main.s` is the engine, `scenes.s` the five scenes. Every scanline has its own
    scroll position, palette and tile bank, from tables the scenes fill in each frame: tech-tech,
    mirrors, 3x stretched text, copper bars and gradients are all just per-line values. The LCD
    interrupt writes them at the start of each line's horizontal blank; lines whose values don't
    change are skipped (a small display list per scene), which keeps the interrupt to a third of
    the CPU or less. Stars are sprites behind the background, so they pass behind the logo.
-   The player runs from the timer interrupt with interrupts enabled, so it never delays a line.
-4. **Visualizer.** Every sound register write the player makes also goes to `VizOnWrite`
-   (end of `player.s`), which keeps a copy of all registers and tracks each channel's volume:
+   The player runs from the timer interrupt with interrupts enabled (off only for a few cycles
+   at a time), so it hardly delays a line.
+4. **Visualizer.** The player only notes where each group starts; once per frame the main loop
+   replays those writes into `VizOnWrite` (`viz.s`), so the music never waits for the visualizer.
+   It keeps a copy of all registers and tracks each channel's volume:
    - a new note starts at the volume in its envelope register;
    - LSDj's soft envelopes change the volume while a note plays by rewriting the envelope
      register, a DMG quirk known as "zombie mode" (for example `09`, `11`, `18` lowers the
@@ -167,8 +182,10 @@ sound-engine step on the LCD interrupt. LSDj 9.x runs its sound engine from the 
 interrupt instead (measured with LSDj 9.3.9: no LCD interrupts, 360 timer interrupts per second
 on DMG), so recordings had no steps at all and played back as one burst. The
 [M64GitHub/lsdpack](https://github.com/M64GitHub/lsdpack) fork adds `-t` (mark steps on the
-timer interrupt) and `-l` (cut songs), and builds with RGBDS 1.0 and CMake 4. lsdj-album records
-with `lsdpack -d -t`.
+timer interrupt) and `-l` (cut songs), builds with RGBDS 1.0 and CMake 4, and its player writes
+LSDj 9.x's wave reloads in LSDj's order. lsdj-album records with `lsdpack -r -d -t` (every write
+with its cycle) and plays with its own player: lsdpack's format keeps which step a write belongs
+to, not when in the step it happened.
 
 ## Testing without a Game Boy
 
@@ -181,11 +198,12 @@ It saves PNG screenshots, presses buttons and prints the audio level per second 
 silence). `make demo` produces `docs/screenshot.png` and `docs/demo.gif` (a tour of the scenes)
 this way.
 
-`make prof` runs each scene for about five seconds on a profiling build of the same emulator and
-lists where the CPU time goes (the idle time shows as `MainLoop`). `make ticks` checks the music:
-every one of the 360 player steps per second must happen (a lost one makes the song drag and the
-WAV channel's samples break up), and how late they start. `DEBUG=1` shows the load on the Game
-Boy itself, on the song name line.
+`make bare` builds `NAME-bare.gb`: the first song alone (looping, no graphics), for listening tests against
+LSDj. `make prof` runs each scene for about five seconds on a profiling build of the same emulator and
+lists where the CPU time goes (the idle time shows as `MainLoop`). `make timing` checks the
+music: in each scene, the ROM's sound register writes (`gbshot --writes`) against LSDj's own,
+write by write: all must be there, in order, and how far off LSDj's times they are. `DEBUG=1`
+shows the load on the Game Boy itself, on the song name line.
 
 ## Files
 
@@ -194,7 +212,10 @@ Boy itself, on the song name line.
 | `main.s` | engine: raster interrupt, scene changes and fades, levels, controls |
 | `scenes.s` | the five scenes, stars, logo effects |
 | `ui.inc` | constants both share |
-| `player.s` | lsdpack's player + visualizer hooks + auto-advance |
+| `docs/timed-player.md` | why the player writes at LSDj's times, and how |
+| `timedplay.s` | the player: each write at LSDj's time; song order, auto-advance |
+| `viz.s` | what the visualizer knows about the sound chip (registers, volumes, notes) |
+| `tools/timedpack.py` | LSDj register logs (`lsdpack -r`) to the player's stream |
 | `tools/mkgfx.py` | logo, font, sprite and scene tiles |
 | `tools/mktables.py` | sine, fade, pitch-to-band and perspective tables |
 | `tools/mkconfig.py` | SCENE, AUTOSCENE, SCROLLTEXT, DEBUG for the assembler |
@@ -207,11 +228,14 @@ Boy itself, on the song name line.
 ## Credits
 
 - [LSDj](https://www.littlesounddj.com) and [lsdpack](https://github.com/jkotlinski/lsdpack) by
-  Johan Kotlinski. lsdj-album is built on lsdpack's recorder and player.
+  Johan Kotlinski. lsdj-album is built on lsdpack's recorder (and used its player until 2026-12).
 - [Gambatte](https://github.com/sinamas/gambatte) by Sindre Aamås (inside lsdpack).
 - [RGBDS](https://rgbds.gbdev.io) and the [Pan Docs](https://gbdev.io/pandocs/) by the gbdev
   community.
-- lsdj-album by Mario 64 ([M64GitHub](https://github.com/M64GitHub)), with Claude.
+- lsdj-album by Mario 64 ([M64GitHub](https://github.com/M64GitHub)) and Claude (Anthropic).
+  The timed player, the measurements behind it and [docs/timed-player.md](docs/timed-player.md)
+  are Claude's work; the glitch that started it, and the channel behind it, were found by Mario 64's
+  ears, which also had the last word on every version.
 
 ## License
 

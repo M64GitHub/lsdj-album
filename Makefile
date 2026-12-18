@@ -8,7 +8,8 @@
 #   make SAVE=... ONLY=3 LENGTH=240 NAME=song3   one song, cut after 240 s
 #   make SAVE=... demo             docs/screenshot.png + docs/demo.gif (headless)
 #   make SAVE=... prof             CPU time per routine in each scene (headless)
-#   make SAVE=... ticks            music tick timing in each scene: lost or late ticks
+#   make SAVE=... timing           music timing in each scene against LSDj's own
+#   make SAVE=... bare             NAME-bare.gb: the first song alone, no graphics
 #   make SAVE=... SCENE=sunset     start in another scene (1-5 or classic scope
 #                                  spectrum sunset cracktro); B switches live
 #   make SAVE=... AUTOSCENE=30     change scene every 30 s (SELECT toggles)
@@ -76,7 +77,7 @@ GAMBATTE := $(LSDPACK)/libgambatte
 
 all: $(NAME).gb
 
-$(NAME).gb: $(W)/main.o $(W)/scenes.o $(W)/player.o $(W)/songs.o $(W)/names.o
+$(NAME).gb: $(W)/main.o $(W)/scenes.o $(W)/timedplay.o $(W)/viz.o $(W)/songs.o $(W)/names.o
 	rgblink -o $@ -m $(NAME).map -n $(NAME).sym $^
 	rgbfix -v -m 0x19 -p 0xFF -t "$(TITLE)" $@
 
@@ -106,8 +107,10 @@ $(W)/config.inc: FORCE
 	python3 -I tools/mkconfig.py $@ "$(SCENE)" "$(AUTOSCENE)" "$(DEBUG)" "$(SCROLLTEXT)"
 FORCE:
 
-# --- record the songs (on copies: lsdpack's emulator writes the .sav back) ---
-# again when ROM, the save(s), SKIP, ONLY or LENGTH change, or lsdpack does
+# --- record the songs: every register write LSDj makes, with its CPU cycle
+# (lsdpack -r, on copies: its emulator writes the .sav back); again when ROM,
+# the save(s), SKIP, ONLY or LENGTH change, or lsdpack does. Then pack them for
+# timedplay.s, which writes them at LSDj's times (tools/timedpack.py) ---
 $(W)/source.txt: FORCE
 	@mkdir -p $(W)
 	@printf '%s\n' "$(ROM)" "$(SAVE)" "$(SAVES)" "$(SKIP)" "$(LENGTH)" | cmp -s - $@ || \
@@ -115,23 +118,36 @@ $(W)/source.txt: FORCE
 $(W)/album.sav: $(SAVE_FILES) $(W)/source.txt tools/lsdj_pack.py
 	rm -f $@
 	python3 -I tools/lsdj_pack.py $@ $(SAVES)
-$(W)/songs.s: $(ROM) $(ALBUM_SAV) $(W)/source.txt tools/mknames.py tools/lsdj_drop.py $(LSDPACK_BIN)
-	mkdir -p $(W) && rm -f $(W)/songs.* $(W)/names.*
-	cp "$(ROM)" $(W)/songs.gb
-	python3 -I tools/lsdj_drop.py "$(ALBUM_SAV)" $(W)/songs.sav $(SKIP)
-	python3 -I tools/mknames.py $(W)/songs.sav $(W)/names.asm
-	cd $(W) && "$(abspath $(LSDPACK_BIN))" $(FLAGS) songs.gb
+$(W)/raw/songs.stamp: $(ROM) $(ALBUM_SAV) $(W)/source.txt tools/mknames.py tools/lsdj_drop.py $(LSDPACK_BIN)
+	rm -rf $(W)/raw $(W)/names.* && mkdir -p $(W)/raw
+	cp "$(ROM)" $(W)/raw/songs.gb
+	python3 -I tools/lsdj_drop.py "$(ALBUM_SAV)" $(W)/raw/songs.sav $(SKIP)
+	python3 -I tools/mknames.py $(W)/raw/songs.sav $(W)/names.asm
+	cd $(W)/raw && "$(abspath $(LSDPACK_BIN))" -r $(FLAGS) songs.gb
+	touch $@
+$(W)/songs.asm: $(W)/raw/songs.stamp tools/timedpack.py
+	python3 -I tools/timedpack.py $@ $(W)/raw/songs-*.txt
 
-$(W)/songs.o: $(W)/songs.s
+$(W)/songs.o: $(W)/songs.asm
 	rgbasm -o $@ $<
-$(W)/names.o: $(W)/songs.s $(GEN)
+$(W)/names.o: $(W)/songs.asm $(GEN)
 	rgbasm -I $(W) -o $@ $(W)/names.asm
-$(W)/player.o: player.s | $(W)/songs.s
+$(W)/timedplay.o: timedplay.s | $(W)/songs.asm
+	rgbasm -Wall -D TP_ALBUM -o $@ $<
+$(W)/viz.o: viz.s
 	rgbasm -Wall -o $@ $<
-$(W)/main.o: main.s ui.inc $(GEN) $(W)/config.inc | $(W)/songs.s
+$(W)/main.o: main.s ui.inc $(GEN) $(W)/config.inc | $(W)/songs.asm
 	rgbasm -Wall -I $(W) -o $@ $<
-$(W)/scenes.o: scenes.s ui.inc $(GEN) $(W)/config.inc | $(W)/songs.s
+$(W)/scenes.o: scenes.s ui.inc $(GEN) $(W)/config.inc | $(W)/songs.asm
 	rgbasm -Wall -I $(W) -o $@ $<
+
+# the songs alone (tools/timedtest.s, no graphics): the player against LSDj by ear
+bare: $(NAME)-bare.gb
+$(NAME)-bare.gb: tools/timedtest.s timedplay.s $(W)/songs.o
+	rgbasm -Wall -o $(W)/timedtest.o tools/timedtest.s
+	rgbasm -Wall -o $(W)/timedplay-bare.o timedplay.s
+	rgblink -o $@ $(W)/timedtest.o $(W)/timedplay-bare.o $(W)/songs.o
+	rgbfix -v -m 0x19 -p 0xFF -t "$(TITLE)" $@
 
 run: $(NAME).gb
 	open -a SameBoy $(NAME).gb
@@ -170,13 +186,13 @@ prof: $(NAME).gb $(GBPROF)
 	    echo "--- scene $$((i + 1))"; python3 -I tools/gbshot/profreport.py $(W)/prof$$i.txt $(NAME).sym 320 $${TOP:-8}; \
 	done
 
-# each scene for ~25 s: are music ticks lost (the song drags, WAV samples break
-# up) or late? (tools/gbshot/ticks.py)
-ticks: $(NAME).gb $(GBPROF)
+# each scene for ~60 s: does the ROM write what LSDj wrote, in order, and how
+# far off LSDj's times (tools/gbshot/timing.py)
+timing: $(NAME).gb $(GBSHOT)
 	@for i in 0 1 2 3 4; do \
 	    b=""; k=1; while [ $$k -le $$i ]; do b="$$b B:$$((k * 60))"; k=$$((k + 1)); done; \
-	    GBPROF_TICKS=1 $(GBPROF) $(NAME).gb 1800 0 0 $$b > $(W)/ticks$$i.txt; \
-	    python3 -I tools/gbshot/ticks.py $(W)/ticks$$i.txt "scene $$((i + 1))" 5; \
+	    $(GBSHOT) $(NAME).gb $(W)/timing 3600 - $$b --writes=$(W)/timing$$i.txt > /dev/null; \
+	    python3 -I tools/gbshot/timing.py $(W)/timing$$i.txt "scene $$((i + 1))" $(W)/raw/songs-*.txt; \
 	done
 
 # README pictures: a screenshot, and a tour of the scenes (each DEMO_SCENE
@@ -194,4 +210,4 @@ demo: $(NAME).gb $(GBSHOT)
 clean:
 	rm -rf work gen *.gb *.map *.sym
 
-.PHONY: all lsdpack run songs info gbshot gbprof prof ticks demo clean FORCE
+.PHONY: all lsdpack run songs info gbshot gbprof prof timing bare demo clean FORCE
