@@ -1,61 +1,106 @@
-; main.s - lsdj-album front end (DMG): screen, visualizer, controls
+; main.s - lsdj-album front end (DMG): raster engine, scenes, controls
 ; Copyright (C) 2026  Mario 64 (github.com/M64GitHub)
 ; SPDX-License-Identifier: GPL-2.0-or-later
 ; Part of lsdj-album: https://github.com/M64GitHub/lsdj-album
 ;
-; Screen: logo, current song name + number, a scrolling waveform and four
-; LED meters (PU1 PU2 WAV NOI). The meters follow what the player really
-; writes to the sound chip (VizOnWrite in player.s): note triggers set the
-; volume, LSDj's soft-envelope writes are modelled like the DMG does ("zombie
-; mode"), and hardware envelopes are stepped here. WAV shows NR32's level.
-; The waveform shows the combined level (square-root scaled), with a little
-; randomness so it looks like audio.
+; The screen is a set of "scenes" (scenes.s): different visualizers around the
+; same logo and song name line. This file is the engine they share:
 ;
-; Controls: A = next song, B = previous song. Songs advance by themselves.
+; - Raster engine. Every scanline has its own SCX, SCY, BGP and LCDC, taken from
+;   tables the scenes fill in (tech-tech, mirrors, stretched text, gradients).
+;   The LCD STAT interrupt fires at the start of each HBlank and writes the
+;   values for the next line. Two table buffers: scenes write the back buffer,
+;   the VBlank interrupt swaps them once a frame is complete.
+; - Tiles. Lines 0-63 show BG tiles from $8000 (block 0: the logo), the rest
+;   from $8800/$9000 (block 2: up to 127 tiles per scene, plus the free part of
+;   block 1). Block 1 holds the font and the sprite tiles.
+; - Sprites (stars) go behind the background: they show only on colour 0, the
+;   black background, so they pass behind the logo.
+; - Music. The player runs from the timer interrupt (360 Hz) with interrupts
+;   enabled, so the raster interrupt can cut in. It switches ROM banks; the
+;   timer ISR puts back the UI's bank (hUiBank) when it is done. Code and data
+;   that interrupts use must be in ROM0.
+; - Scene changes fade to black, load the next scene's tiles and map while the
+;   screen is dark, and fade back in.
 ;
-; Timing: the music runs from the timer interrupt (360 Hz). The UI renders
-; into WRAM buffers and copies one buffer per VBlank (waveform and meters
-; alternate, so each updates at 30 Hz).
+; Controls: A / RIGHT = next song, LEFT = previous song, B / DOWN = next scene,
+; UP = previous scene, SELECT = scenes change by themselves on / off.
 
+INCLUDE "ui.inc"
 INCLUDE "gfx_const.inc"
-
-; --- hardware registers ---
-DEF rP1   EQU $FF00
-DEF rTIMA EQU $FF05
-DEF rTMA  EQU $FF06
-DEF rTAC  EQU $FF07
-DEF rIF   EQU $FF0F
-DEF rLCDC EQU $FF40
-DEF rLY   EQU $FF44
-DEF rBGP  EQU $FF47
-DEF rIE   EQU $FFFF
-DEF SCRN  EQU $9800
-
-; --- screen layout (tiles) ---
-DEF LOGO_ROW  EQU 0
-DEF LOGO_COL  EQU (20 - LOGO_W) / 2
-DEF NAME_ROW  EQU 8
-DEF NAME_COL  EQU 1
-DEF NAME_LEN  EQU 18            ; 8 name + 5 blank + "NN/MM"
-DEF WAVE_ROW  EQU 9             ; 4 rows: outer-up, inner-up, inner-down, outer-down
-DEF WAVE_COL  EQU 1
-DEF WAVE_W    EQU 18            ; tiles, 2 samples each
-DEF WAVE_N    EQU WAVE_W * 2    ; samples of history
-DEF METER_ROW EQU 14            ; 4 rows: PU1 PU2 WAV NOI
-DEF LABEL_COL EQU 1
-DEF METER_COL EQU 4
-DEF SEGS      EQU 15            ; one segment per volume step
+INCLUDE "config.inc"
 
 DEF NUM_SONGS EQUS "((SongLocationsEnd - SongLocations) / 4)"
 
     ASSERT (SongNamesEnd - SongNames) / 8 == NUM_SONGS, \
         "song name count differs from recorded song count"
 
+; Clear the STAT request in IF. IF is read-modify-written: a timer overflow
+; between the read and the write would be wiped out (a lost music tick). TIMA
+; steps every 16 M-cycles, the read to the write takes 11: if TIMA is about to
+; overflow ($FF), let it overflow first.
+MACRO DROP_STAT_IRQ
+.tima\@:
+    ldh a,[rTIMA]
+    inc a
+    jr  z,.tima\@
+    ldh a,[rIF]
+    and ~IEF_STAT
+    ldh [rIF],a
+ENDM
+
+DEF ST_RUN  EQU 0               ; scene states
+DEF ST_OUT  EQU 1
+DEF ST_IN   EQU 2
+
 SECTION "vblank_vector", ROM0[$40]
     jp  VBlankISR
 
+SECTION "stat_vector", ROM0[$48]
+    push af
+    ldh a,[rLY]                 ; as early as possible: served late, the
+    push hl                     ; line would be the wrong one
+    inc a
+    jp  hStatISR                ; HRAM: see StatRom
+
+; The timer ISR runs the player with interrupts on (the raster ISR must not
+; wait), but with the timer itself masked so a tick never interrupts a tick.
+; It continues over the unused serial and joypad vectors.
 SECTION "timer_vector", ROM0[$50]
-    jp  TimerISR
+TimerISR:
+    push af
+    ldh a,[rIE]
+    and ~IEF_TIMER
+    ldh [rIE],a
+    ei
+    ld  a,1
+    ldh [hInTick],a
+    IF DEBUG_CPU
+        ldh a,[rDIV]
+        ldh [hDbgT0],a
+    ENDC
+    call LsdjTick
+    IF DEBUG_CPU
+        push hl
+        ldh a,[rDIV]
+        ld  hl,hDbgT0
+        sub [hl]
+        ld  hl,hDbgMusic
+        add [hl]
+        ld  [hl],a
+        pop hl
+    ENDC
+    ldh a,[hUiBank]             ; the player switched banks
+    ld  [$2000],a
+    xor a
+    ld  [$3000],a
+    ldh [hInTick],a
+    di                          ; (IE: read-modify-write)
+    ldh a,[rIE]
+    or  IEF_TIMER
+    ldh [rIE],a
+    pop af
+    reti
 
 SECTION "header", ROM0[$100]
     nop
@@ -76,7 +121,7 @@ Start:
     xor a
     ldh [rLCDC],a
 
-    ; zero UI state and the player's viz shadow
+    ; clear RAM: UI variables, the player's viz shadow, scene RAM, HRAM
     ld  hl,VarsStart
     ld  bc,VarsEnd - VarsStart
     xor a
@@ -85,19 +130,45 @@ Start:
     ld  bc,VizNewNote + 4 - VizRegs
     xor a
     call MemFill
-
-    ; tiles, empty map, logo, meter labels
-    ld  hl,$8000
-    ld  de,GfxTiles
-    ld  bc,GfxTilesEnd - GfxTiles
-    call MemCopy
-    ld  hl,SCRN
-    ld  bc,32 * 32
-    ld  a,TILE_BLACK
+    ld  hl,SceneRam
+    ld  bc,SceneRamEnd - SceneRam
+    xor a
+    call MemFill
+    ld  hl,ShadowOAM
+    ld  bc,160
+    xor a
+    call MemFill
+    ld  hl,$FF80
+    ld  bc,$7F
+    xor a
     call MemFill
 
+    ld  hl,hOAMDMA              ; OAM DMA routine runs from HRAM
+    ld  de,DmaRom
+    ld  bc,DmaRomEnd - DmaRom
+    call MemCopy
+    ld  hl,hStatISR             ; ... and the raster ISR
+    ld  de,StatRom
+    ld  bc,StatRomEnd - StatRom
+    call MemCopy
+    ld  a,$C3                   ; hSceneVBlank: jp NoVBlank
+    ldh [hSceneVBlank],a
+    ld  a,LOW(NoVBlank)
+    ldh [hSceneVBlank + 1],a
+    ld  a,HIGH(NoVBlank)
+    ldh [hSceneVBlank + 2],a
+    call hOAMDMA
+
+    ; VRAM: clear, then logo, font and sprite tiles, logo map
+    ld  hl,$8000
+    ld  bc,$2000
+    xor a
+    call MemFill
+    ld  de,GfxCommon
+    call LoadTiles
+    UI_BANK LogoMap
     ld  de,LogoMap
-    ld  hl,SCRN + LOGO_ROW * 32 + LOGO_COL
+    ld  hl,SCRN + (20 - LOGO_W) / 2
     ld  b,LOGO_H
 .logo_row
     ld  c,LOGO_W
@@ -113,47 +184,53 @@ Start:
     pop de
     dec b
     jr  nz,.logo_row
+    UI_BANK SinTab
 
-    ld  de,Labels
-    ld  hl,SCRN + METER_ROW * 32 + LABEL_COL
-    ld  b,4
-.label_row
-    REPT 3
-        ld  a,[de]
-        inc de
-        ld  [hl+],a
-    ENDR
-    push de
-    ld  de,32 - 3
-    add hl,de
-    pop de
-    dec b
-    jr  nz,.label_row
-
-    ; flat waveform, dark meters
-    ld  hl,WaveHist
-    ld  bc,WAVE_N
-    ld  a,1
+    ; raster tables: everything black until the first scene fades in
+    ld  hl,RASTER_A
+    ld  bc,$800
+    xor a
     call MemFill
-    call RenderWave
-    call RenderMeters
-    call CopyWave
-    call CopyMeters
+    ld  a,HIGH(RASTER_A)
+    ldh [hFront],a
+    ld  a,HIGH(RASTER_B)
+    ldh [hBack],a
+    FOR BUF, 2
+        ld  hl,RASTER_A + BUF * $400 + T_BGP * 256
+        ld  bc,256
+        ld  a,PAL_BLACK
+        call MemFill
+    ENDR
+    ld  a,PAL_BLACK
+    ldh [rBGP],a
+    ldh [rOBP0],a
+    ldh [rOBP1],a
+    ldh [hObp0],a
+    ldh [hObp1],a
 
-    ; first song
+    ; first song, its name line
     ld  a,$FF
     ld  [ShownSong],a
     xor a
     call LsdjPlaySong
     call CheckSongChange
     call CopyName
-    xor a
-    ld  [NameDirty],a
 
     ld  a,$5A
     ld  [Seed],a
-    ld  a,%11100100             ; 3 = black ... 0 = white
-    ldh [rBGP],a
+    ld  a,AUTO_SCENE
+    ld  [AutoScene],a
+
+    ; first scene, faded in from black
+    ld  a,DEFAULT_SCENE
+    ld  [Scene],a
+    call EnterScene
+    ld  a,8
+    ld  [FadePos],a
+    ld  a,3
+    ld  [FadeLevel],a
+    ld  a,ST_IN
+    ld  [SceneState],a
 
     ; music timer: 65536 Hz / 182 = 360.1 Hz (LSDj 9.x on DMG ticks at 360.2 Hz)
     ld  a,256 - 182
@@ -162,144 +239,477 @@ Start:
     ld  a,%110                  ; timer on, 65536 Hz
     ldh [rTAC],a
 
-    ld  a,%10010001             ; LCD on, BG tiles at $8000, BG on
+    ld  a,STAT_HBLANK           ; STAT interrupt at the start of HBlank
+    ldh [rSTAT],a
+    ld  a,LCDC_LOGO
     ldh [rLCDC],a
     xor a
     ldh [rIF],a
-    ld  a,%101                  ; VBlank + timer interrupts
+    ld  a,IEF_VBLANK | IEF_STAT | IEF_TIMER
     ldh [rIE],a
     ei
 
+; One frame per pass: wait until the VBlank ISR has shown the last one, then
+; read the pad, follow the music and let the scene draw the next frame.
 MainLoop:
     halt
-    ldh a,[hVBlank]
+    ldh a,[hReady]
     and a
-    jr  z,MainLoop
-    xor a
-    ldh [hVBlank],a
+    jr  nz,MainLoop
 
-    call VBlankCopy             ; first: we are at the start of VBlank
+    IF DEBUG_CPU
+        ldh a,[rDIV]
+        ld  [DbgStart],a
+        ldh a,[hVbl]
+        ld  [DbgVbl],a
+        di
+        ldh a,[hDbgMusic]
+        ld  b,a
+        xor a
+        ldh [hDbgMusic],a
+        ei
+        ld  hl,DbgMax + 2       ; music ticks in the last frame
+        ld  a,b
+        cp  [hl]
+        jr  c,.no_mmax
+        ld  [hl],a
+.no_mmax
+    ENDC
     call ReadInput
     call CheckSongChange
     call UpdateLevels
+    call SceneControl
+    IF DEBUG_CPU
+        ldh a,[rDIV]
+        ld  [DbgMid],a
+    ENDC
+    ld  hl,Frame
+    inc [hl]
+    ld  hl,SceneUpdatePtr
+    ld  a,[hl+]
+    ld  h,[hl]
+    ld  l,a
+    call CallHL
+    call FinishFrame
+    IF DEBUG_CPU
+        call DebugCpu
+    ENDC
+    ld  a,1
+    ldh [hReady],a
+    jr  MainLoop
 
-    ld  a,[Frame]
-    inc a
-    ld  [Frame],a
-    and 1
-    jr  nz,.meters
-    call PushWave
-    call RenderWave
-    ld  a,1
-    ld  [WaveDirty],a
-    jr  MainLoop
-.meters
-    call RenderMeters
-    ld  a,1
-    ld  [MetersDirty],a
-    jr  MainLoop
+CallHL:
+    jp  hl
+
+NoVBlank:
+    ret
 
 ; ---------------------------------------------------------------------------
-; Interrupts
+; Interrupts (ROM0 only: they can run while the player has a music bank in)
 
+; Start of HBlank: registers for the next line from the front table buffer.
+; Runs from HRAM (copied there at boot) so the VBlank ISR can patch the
+; buffer's page into the code. A line whose LCDC entry has LCDC_STOP set ends
+; a run of lines (StatStop): RasterResume[line] says where the next run starts
+; (0 = none), lines in between keep the registers.
+StatRom:
+LOAD "stat_hram", HRAM
+hStatISR:                       ; a = line + 1 (from the vector)
+    ld  l,a
+hStatPage:
+    ld  h,HIGH(RASTER_A)        ; patched: the front buffer
+    ld  a,[hl]
+    ldh [rSCX],a
+    inc h
+    ld  a,[hl]
+    ldh [rSCY],a
+    inc h
+    ld  a,[hl]
+    ldh [rBGP],a
+    inc h
+    ld  a,[hl]
+    ldh [rLCDC],a
+    bit 6,a                     ; LCDC_STOP
+    jp  nz,StatStop
+    pop hl
+    pop af
+    reti
+ENDL
+StatRomEnd:
+
+; The line just written ends a run: wait for the next run (an LYC interrupt
+; on the line before it, StatLyc) or stop until VBlank
+StatStop:
+    ld  h,HIGH(RasterResume)
+    ld  a,[hl]                  ; line where the next run starts, 0 = none
+    and a
+    jr  z,.off
+    dec a
+    ldh [rLYC],a
+    ld  a,STAT_LYC
+    ldh [rSTAT],a
+    DROP_STAT_IRQ               ; drop the request the STAT write made
+    ld  a,$C3                   ; hStatISR: jp StatLyc
+    ldh [hStatISR],a
+    ld  a,LOW(StatLyc)
+    ldh [hStatISR + 1],a
+    ld  a,HIGH(StatLyc)
+    ldh [hStatISR + 2],a
+    pop hl
+    pop af
+    reti
+.off
+    ldh a,[rIE]
+    and ~IEF_STAT
+    ldh [rIE],a
+    pop hl
+    pop af
+    reti
+
+; LYC interrupt on the line before the raster starts: from now on at every
+; HBlank, and hStatISR back to its first instructions (ld l,a / ld h,page)
+StatLyc:
+    ld  a,STAT_HBLANK
+    ldh [rSTAT],a
+    DROP_STAT_IRQ               ; drop the request the STAT write made
+    ld  a,$6F
+    ldh [hStatISR],a
+    ld  a,$26
+    ldh [hStatISR + 1],a
+    ldh a,[hFront]
+    ldh [hStatISR + 2],a
+    pop hl
+    pop af
+    reti
+
+; Start of VBlank: if the main loop finished a frame, show it (swap the
+; raster tables, sprites, palettes, VRAM updates of the scene)
 VBlankISR:
     push af
-    ld  a,1
-    ldh [hVBlank],a
-    pop af
-    reti
-
-TimerISR:
-    push af
-    call LsdjTick
-    pop af
-    reti
-
-; ---------------------------------------------------------------------------
-; VRAM updates (one buffer per VBlank)
-
-VBlankCopy:
-    ldh a,[rLY]
-    cp  144
-    ret c                       ; VBlank already over: skip this frame
-    cp  149
-    ret nc                      ; too little VBlank left for a full copy
+    push bc
+    push de
+    push hl
+    ld  e,0                     ; e = 1: a new frame is shown
+    ldh a,[hReady]
+    and a
+    jr  z,.line0                ; not ready: the same buffer once more
+    xor a
+    ldh [hReady],a
+    ldh a,[hBack]
+    ldh [hFront],a
+    xor HIGH(RASTER_A ^ RASTER_B)
+    ldh [hBack],a
+    inc e
+.line0                          ; line 0's registers, also when nothing was
+    ldh a,[hFront]              ; swapped (the raster may have stopped early,
+    ld  h,a                     ; with other values in the registers)
+    ld  l,0
+    ld  a,[hl]
+    ldh [rSCX],a
+    inc h
+    ld  a,[hl]
+    ldh [rSCY],a
+    inc h
+    ld  a,[hl]
+    ldh [rBGP],a
+    inc h
+    ld  a,[hl]
+    and ~LCDC_STOP
+    ldh [rLCDC],a
+    ; raster interrupt for the next frame: lines up to the buffer's start line
+    ; keep line 0's values; an LYC interrupt on the line before switches on
+    ; the per-line (HBlank) interrupt (StatLyc)
+    ldh a,[hFront]
+    add T_LCDC
+    ld  h,a
+    ld  l,RASTER_START
+    ld  a,[hl]
+    cp  2
+    jr  c,.from_line_1
+    dec a
+    ldh [rLYC],a
+    ld  a,STAT_LYC
+    ldh [rSTAT],a
+    ld  a,$C3                   ; hStatISR: jp StatLyc
+    ldh [hStatISR],a
+    ld  a,LOW(StatLyc)
+    ldh [hStatISR + 1],a
+    ld  a,HIGH(StatLyc)
+    ldh [hStatISR + 2],a
+    jr  .stat_on
+.from_line_1
+    ld  a,STAT_HBLANK
+    ldh [rSTAT],a
+    ld  a,$6F                   ; hStatISR: ld l,a / ld h,<front page>
+    ldh [hStatISR],a
+    ld  a,$26
+    ldh [hStatISR + 1],a
+    ldh a,[hFront]
+    ldh [hStatISR + 2],a
+.stat_on
+    DROP_STAT_IRQ               ; (writing STAT asks for one on a DMG) none pending
+    ldh a,[rIE]
+    or  IEF_STAT
+    ldh [rIE],a
+    ld  hl,hVbl
+    inc [hl]
+    ; a new frame: sprites now (OAM DMA, interrupts off), then the VRAM
+    ; updates, which let a waiting music tick in between their pieces
+    dec e
+    jr  nz,.levels
+    ldh a,[hObp0]
+    ldh [rOBP0],a
+    ldh a,[hObp1]
+    ldh [rOBP1],a
+    call hOAMDMA
+    VBLANK_WINDOW .levels
     ld  a,[NameDirty]
     and a
-    jr  z,.not_name
-    xor a
-    ld  [NameDirty],a
-    di
-    call CopyName
-    ei
-    ret
-.not_name
-    ld  a,[WaveDirty]
+    call nz,CopyName
+    VBLANK_WINDOW .levels
+    call hSceneVBlank
+.levels
+    ldh a,[hInTick]             ; inside the player: VizVol may be half-written
     and a
-    jr  z,.not_wave
+    call z,LevelsVBlank
+    pop hl
+    pop de
+    pop bc
+    pop af
+    reti
+
+; ---------------------------------------------------------------------------
+; Scenes
+
+SceneTable:                     ; init (screen dark), update (each frame), VBlank (ROM0)
+    dw ClassicInit, ClassicUpdate, ClassicVBlank
+    dw ScopeInit, ScopeUpdate, ScopeVBlank
+    dw SpectrumInit, SpectrumUpdate, SpectrumVBlank
+    dw SunsetInit, SunsetUpdate, SunsetVBlank
+    dw CrackInit, CrackUpdate, CrackVBlank
+    ASSERT (@ - SceneTable) / 6 == NUM_SCENES
+
+; a = scene to switch to (fades out first)
+RequestScene:
+    ld  [NextScene],a
+    ld  a,ST_OUT
+    ld  [SceneState],a
     xor a
-    ld  [WaveDirty],a
-    di
-    call CopyWave
-    ei
+    ld  [FadePos],a
     ret
-.not_wave
-    ld  a,[MetersDirty]
+
+; fades, and the automatic scene change
+SceneControl:
+    ld  a,[SceneState]
+    cp  ST_OUT
+    jr  z,.out
+    cp  ST_IN
+    jr  z,.in
+    ld  a,[AutoScene]
     and a
     ret z
+    ld  hl,SceneTimer
+    inc [hl]
+    jr  nz,.no_carry
+    inc hl
+    inc [hl]
+    dec hl
+.no_carry
+    ld  a,[hl+]
+    cp  LOW(SCENE_FRAMES)
+    ret nz
+    ld  a,[hl]
+    cp  HIGH(SCENE_FRAMES)
+    ret nz
+    ld  a,[Scene]
+    inc a
+    cp  NUM_SCENES
+    jr  c,RequestScene
     xor a
-    ld  [MetersDirty],a
-    di
-    call CopyMeters
-    ei
+    jr  RequestScene
+
+.out                            ; 2 frames per step; both buffers black at 8
+    ld  hl,FadePos
+    inc [hl]
+    ld  a,[hl]
+    cp  8
+    jr  c,.set_level
+    ld  a,[NextScene]
+    ld  [Scene],a
+    call EnterScene
+    ld  a,ST_IN
+    ld  [SceneState],a
+    ld  a,8
+    ld  [FadePos],a
+    ld  a,3
+    ld  [FadeLevel],a
+    ret
+.in
+    ld  hl,FadePos
+    dec [hl]
+    ld  a,[hl]
+    jr  nz,.set_level
+    ld  [FadeLevel],a
+    ld  a,ST_RUN
+    ld  [SceneState],a
+    ret
+.set_level
+    srl a
+    cp  3
+    jr  c,.lvl
+    ld  a,3
+.lvl
+    ld  [FadeLevel],a
     ret
 
-CopyWave:
-    ld  hl,WaveBuf
-    FOR ROW, 4
-        ld  de,SCRN + (WAVE_ROW + ROW) * 32 + WAVE_COL
-        REPT WAVE_W
-            ld  a,[hl+]
-            ld  [de],a
-            inc e
-        ENDR
+; Set up [Scene] while the screen is dark (or the LCD off): the scene's tiles,
+; map and fixed raster values. Takes a few frames; the music keeps playing.
+EnterScene:
+    ld  a,LOW(NoVBlank)         ; no VRAM updates from the old scene
+    ldh [hSceneVBlank + 1],a
+    ld  a,HIGH(NoVBlank)
+    ldh [hSceneVBlank + 2],a
+    ld  hl,ShadowOAM            ; no sprites
+    ld  bc,160
+    xor a
+    call MemFill
+    ld  hl,SceneRam
+    ld  bc,SceneRamEnd - SceneRam
+    xor a
+    call MemFill
+    ld  a,PAL_NORMAL
+    ld  [ObpBase0],a
+    ld  [ObpBase1],a
+    ld  hl,SCRN + SCENE_ROW * 32
+    ld  bc,(32 - SCENE_ROW) * 32
+    ld  e,0
+    call VramFill
+    call RasterDefaults
+    ld  hl,SceneTimer
+    xor a
+    ld  [hl+],a
+    ld  [hl],a
+
+    ld  a,[Scene]               ; hl = SceneTable + scene * 6
+    ld  l,a
+    add a
+    add l
+    add a
+    ld  l,a
+    ld  h,0
+    ld  de,SceneTable
+    add hl,de
+    ld  a,[hl+]                 ; init
+    ld  e,a
+    ld  a,[hl+]
+    ld  d,a
+    ld  a,[hl+]                 ; update
+    ld  [SceneUpdatePtr],a
+    ld  a,[hl+]
+    ld  [SceneUpdatePtr + 1],a
+    ld  a,[hl+]                 ; VBlank
+    ld  b,a
+    ld  c,[hl]
+    push bc
+    ld  h,d
+    ld  l,e
+    call CallHL
+    pop bc
+    ld  a,b
+    ldh [hSceneVBlank + 1],a
+    ld  a,c
+    ldh [hSceneVBlank + 2],a
+    ret
+
+; both table buffers: SCX = SCY = 0, LCDC: logo tiles for lines 0-63
+; (BGP is left alone: the screen stays dark until the scene draws it)
+RasterDefaults:
+    FOR BUF, 2
+        ld  hl,RASTER_A + BUF * $400 + T_SCX * 256
+        ld  bc,512
+        xor a
+        call MemFill
+        ld  hl,RASTER_A + BUF * $400 + T_LCDC * 256
+        ld  bc,LOGO_LINES
+        ld  a,LCDC_LOGO
+        call MemFill
+        ld  bc,256 - LOGO_LINES
+        ld  a,LCDC_SCENE
+        call MemFill
+        ld  a,1
+        ld  [RASTER_A + BUF * $400 + T_LCDC * 256 + RASTER_START],a
     ENDR
-    ret
+    ld  [RasterStart],a
+    ld  hl,RasterResume
+    ld  bc,256
+    xor a
+    jp  MemFill
 
-CopyMeters:
-    ld  hl,MeterBuf
-    FOR ROW, 4
-        ld  de,SCRN + (METER_ROW + ROW) * 32 + METER_COL
-        REPT SEGS
-            ld  a,[hl+]
-            ld  [de],a
-            inc e
-        ENDR
-    ENDR
-    ret
-
-CopyName:
-    ld  hl,NameBuf
-    ld  de,SCRN + NAME_ROW * 32 + NAME_COL
-    REPT NAME_LEN
-        ld  a,[hl+]
-        ld  [de],a
-        inc e
+; Last step of a frame: fade the back buffer's palettes, line 144 = line 0
+FinishFrame:
+    ld  a,[FadeLevel]
+    and a
+    jr  z,.no_fade
+    add HIGH(FadeLUT)
+    ld  d,a
+    BACK T_BGP, 0
+    ld  c,144
+.fade
+    ld  e,[hl]
+    ld  a,[de]
+    ld  [hl+],a
+    dec c
+    jr  nz,.fade
+    ld  a,[ObpBase0]
+    ld  e,a
+    ld  a,[de]
+    ldh [hObp0],a
+    ld  a,[ObpBase1]
+    ld  e,a
+    ld  a,[de]
+    ldh [hObp1],a
+    jr  .line144
+.no_fade
+    ld  a,[ObpBase0]
+    ldh [hObp0],a
+    ld  a,[ObpBase1]
+    ldh [hObp1],a
+.line144                        ; the raster ISR at line 143 writes entry 144
+    BACK T_LCDC, RASTER_START
+    ld  a,[RasterStart]
+    ld  [hl],a
+    BACK 0, 0
+    REPT 4
+        ld  a,[hl]
+        ld  l,144
+        ld  [hl],a
+        ld  l,0
+        inc h
     ENDR
     ret
 
 ; ---------------------------------------------------------------------------
-; Input: A = next song, B = previous song
+; Input: A / RIGHT = next song, LEFT = previous song, B / DOWN = next scene,
+; UP = previous scene, SELECT = automatic scene change on/off
 
 ReadInput:
-    ld  a,$10                   ; select the action buttons
+    ld  a,$20                   ; direction keys
     ldh [rP1],a
-    REPT 4
+    ldh a,[rP1]
+    ldh a,[rP1]
+    cpl
+    and $0F
+    swap a
+    ld  b,a
+    ld  a,$10                   ; buttons
+    ldh [rP1],a
+    REPT 6
         ldh a,[rP1]             ; read a few times to let the lines settle
     ENDR
     cpl
     and $0F
-    ld  b,a                     ; b = buttons held
+    or  b
+    ld  b,a                     ; b = held: down up left right start select B A
     ld  a,$30
     ldh [rP1],a
     ld  a,[PrevKeys]
@@ -309,10 +719,46 @@ ReadInput:
     ld  a,b
     ld  [PrevKeys],a
 
-    bit 0,c
-    jr  nz,.next
-    bit 1,c
+    ld  a,c
+    and %00010001               ; A, RIGHT
+    jr  nz,.next_song
+    bit 5,c                     ; LEFT
+    jr  nz,.prev_song
+    ld  a,[SceneState]          ; scene keys only while no fade runs
+    cp  ST_RUN
+    ret nz
+    ld  a,c
+    and %10000010               ; B, DOWN
+    jr  nz,.next_scene
+    bit 6,c                     ; UP
+    jr  nz,.prev_scene
+    bit 2,c                     ; SELECT
     ret z
+    ld  a,[AutoScene]
+    xor 1
+    ld  [AutoScene],a
+    ld  hl,SceneTimer
+    xor a
+    ld  [hl+],a
+    ld  [hl],a
+    ret
+.next_scene
+    ld  a,[Scene]
+    inc a
+    cp  NUM_SCENES
+    jp  c,RequestScene
+    xor a
+    jp  RequestScene
+.prev_scene
+    ld  a,[Scene]
+    and a
+    jr  nz,.prev_scene_ok
+    ld  a,NUM_SCENES
+.prev_scene_ok
+    dec a
+    jp  RequestScene
+
+.prev_song
     di
     ld  a,[Song]
     and a
@@ -321,7 +767,7 @@ ReadInput:
 .prev
     dec a
     jr  .play
-.next
+.next_song
     di
     ld  a,[Song]
     inc a
@@ -376,6 +822,7 @@ CheckSongChange:
 
     ld  a,1
     ld  [NameDirty],a
+    ld  [SongChanged],a
     ; new song: meters start from silence
     di
     xor a
@@ -408,6 +855,106 @@ PutDec2:
     ld  [de],a
     inc de
     ret
+
+; VBlank (or LCD off): the name line from NameBuf
+CopyName:
+    xor a
+    ld  [NameDirty],a
+    ld  hl,NameBuf
+    ld  de,SCRN + NAME_ROW * 32 + NAME_COL
+    REPT NAME_LEN
+        ld  a,[hl+]
+        ld  [de],a
+        inc e
+    ENDR
+    ret
+
+IF DEBUG_CPU
+; CPU load on the name line: "C.. S.. M.. L.." = longest common part and
+; scene part of the main loop, most player time in one frame (all in DIV
+; ticks of 64 cycles; a frame is 274), frames late while no scene change ran
+DebugCpu:
+    ldh a,[rDIV]
+    ld  hl,DbgMid
+    sub [hl]
+    ld  b,a                     ; b = ticks for the scene part
+    ld  a,[hl]
+    ld  hl,DbgStart
+    sub [hl]
+    ld  c,a                     ; c = ticks for the common part
+    ldh a,[hVbl]
+    ld  hl,DbgVbl
+    cp  [hl]
+    jr  z,.in_time
+    ld  a,[SceneState]
+    cp  ST_RUN
+    jr  nz,.in_time
+    ld  hl,LateCount
+    inc [hl]
+.in_time
+    ld  hl,DbgMax
+    ld  a,c
+    cp  [hl]
+    jr  c,.no_cmax
+    ld  [hl],a
+.no_cmax
+    inc hl
+    ld  a,b
+    cp  [hl]
+    jr  c,.no_smax
+    ld  [hl],a
+.no_smax
+    ld  a,[Frame]
+    and 31
+    ret nz
+    ld  de,NameBuf
+    ld  hl,DbgMax
+    ld  a,'C'
+    call .item
+    ld  a,'S'
+    call .item
+    ld  a,'M'
+    call .item
+    ld  a,[LateCount]
+    ld  [hl],a
+    ld  a,'L'
+    call .item
+    ld  hl,DbgMax
+    xor a
+    ld  [hl+],a
+    ld  [hl+],a
+    ld  [hl+],a
+    ld  [hl],a
+    inc a
+    ld  [NameDirty],a
+    ret
+.item                           ; a = letter, [hl+] = value: "Lxx "
+    ld  [de],a
+    inc de
+    ld  a,[hl+]
+    call PutHex
+    xor a
+    ld  [de],a
+    inc de
+    ret
+PutHex:
+    push af
+    swap a
+    call .digit
+    pop af
+.digit
+    and $0F
+    cp  10
+    jr  c,.num
+    add 'A' - 10
+    jr  .put
+.num
+    add FONT_0
+.put
+    ld  [de],a
+    inc de
+    ret
+ENDC
 
 ; ---------------------------------------------------------------------------
 ; Channel levels from the player's register shadow
@@ -453,6 +1000,34 @@ MACRO ENV_STEP
 .done\@:
 ENDM
 
+; VBlank ISR (not inside the player): note triggers, envelope steps, volumes.
+; One channel at a time with interrupts off (they share VizVol with the
+; player); a waiting music tick runs in between.
+MACRO LEVELS_CHANNEL ; channel, NRx2 (0 = WAV: no envelope)
+    di
+    ld  a,[TrigAcc + \1]
+    ld  hl,VizNewNote + \1
+    or  [hl]
+    ld  [TrigAcc + \1],a
+    IF \2
+        ENV_STEP \1, \2
+        ld  a,[VizVol + \1]
+        ld  [Vol + \1],a
+    ELSE
+        xor a
+        ld  [VizNewNote + \1],a
+    ENDC
+    ei
+    nop
+ENDM
+LevelsVBlank:
+    LEVELS_CHANNEL 0, $12       ; PU1
+    LEVELS_CHANNEL 1, $17       ; PU2
+    LEVELS_CHANNEL 2, 0         ; WAV
+    LEVELS_CHANNEL 3, $21       ; NOI
+    di
+    ret
+
 ; a = sample: b = min(b, a), c = max(c, a)
 MACRO MINMAX
     cp  b
@@ -465,24 +1040,27 @@ MACRO MINMAX
 .not_max\@:
 ENDM
 
+; Main loop: Disp (shown level 0-15), Peak, Trig (note started this frame),
+; Pulse (level at the last trigger, falling), Energy (sum) and Beat
 UpdateLevels:
-    di                          ; VizVol/VizNewNote are shared with the player
-    ENV_STEP 0, $12             ; PU1
-    ENV_STEP 1, $17             ; PU2
-    ENV_STEP 3, $21             ; NOI
-    xor a
-    ld  [VizNewNote + 2],a
-    ld  a,[VizVol + 0]
-    ld  [Vol + 0],a
-    ld  a,[VizVol + 1]
-    ld  [Vol + 1],a
-    ld  a,[VizVol + 3]
-    ld  [Vol + 3],a
+    di
+    ld  hl,TrigAcc
+    ld  de,Trig
+    REPT 4
+        ld  a,[hl]
+        ld  [de],a
+        xor a
+        ld  [hl+],a
+        inc de
+    ENDR
     ei
 
-    ; WAV: loudness = peak-to-peak of the 32 samples in wave RAM (synth
-    ; waveform or the current drum-kit chunk), scaled by NR32's output level,
-    ; while the DAC (NR30 bit 7) is on
+    ; WAV (every 4th frame): loudness = peak-to-peak of the 32 samples in wave
+    ; RAM (synth waveform or the current drum-kit chunk), scaled by NR32's
+    ; output level, while the DAC (NR30 bit 7) is on
+    ld  a,[Frame]
+    and 3
+    jr  nz,.wav_done
     ld  a,[VizRegs + $1A]
     bit 7,a
     ld  a,0
@@ -524,6 +1102,7 @@ UpdateLevels:
     jr  nz,.wav_shift
 .wav_set
     ld  [Vol + 2],a
+.wav_done
 
     ; shown level: muted if sound is off (NR52) or the channel is panned nowhere (NR51)
     ld  a,[VizRegs + $26]
@@ -571,59 +1150,64 @@ UpdateLevels:
         ld  [PeakHold + CH],a
 .peak_done\@:
     ENDR
+
+    ; pulse: a note start lights it at the channel's level, then it fades
+    FOR CH, 4
+        ld  a,[Pulse + CH]
+        and a
+        jr  z,.p0\@
+        dec a
+.p0\@:
+        ld  b,a
+        ld  a,[Trig + CH]
+        and a
+        jr  z,.pset\@
+        ld  a,[Disp + CH]
+        cp  b
+        jr  nc,.pset2\@
+.pset\@:
+        ld  a,b
+.pset2\@:
+        ld  [Pulse + CH],a
+    ENDR
+
+    ; energy = sum of levels (0-60); a jump of 8 or more is a beat
+    ld  hl,Disp
+    ld  a,[hl+]
+    add [hl]
+    inc hl
+    add [hl]
+    inc hl
+    add [hl]
+    ld  b,a
+    ld  a,[Energy]
+    ld  c,a
+    ld  a,b
+    ld  [Energy],a
+    xor a
+    ld  [Beat],a
+    ld  a,[BeatGap]
+    and a
+    jr  z,.beat_ok
+    dec a
+    ld  [BeatGap],a
+    ret
+.beat_ok
+    ld  a,b
+    sub c
+    ret c
+    cp  8
+    ret c
+    ld  [Beat],a
+    ld  a,8                     ; at most one beat per 8 frames
+    ld  [BeatGap],a
     ret
 
 ; ---------------------------------------------------------------------------
-; Waveform: history of the combined level, newest on the right
-
-PushWave:
-    ld  a,[Disp + 0]
-    ld  b,a
-    ld  a,[Disp + 1]
-    add b
-    ld  b,a
-    ld  a,[Disp + 2]
-    add b
-    ld  b,a
-    ld  a,[Disp + 3]
-    add b                       ; 0..60
-    ld  hl,AmpTab               ; -> amplitude 0..8 in 2-pixel steps
-    add l
-    ld  l,a
-    adc h
-    sub l
-    ld  h,a
-    ld  a,[hl]
-    ld  c,a                     ; texture: take off 0..amp/2 at random
-    srl a
-    ld  b,a
-    call Random
-    and 3
-    cp  b
-    jr  c,.tex_ok
-    ld  a,b
-.tex_ok
-    ld  b,a
-    ld  a,c
-    sub b
-    jr  nz,.nonzero
-    inc a                       ; keep a thin line in silence
-.nonzero
-    ld  b,a
-
-    ld  hl,WaveHist             ; scroll left by one sample
-    ld  c,WAVE_N - 1
-.shift
-    inc hl
-    ld  a,[hl-]
-    ld  [hl+],a
-    dec c
-    jr  nz,.shift
-    ld  [hl],b
-    ret
+; Helpers
 
 ; returns a pseudo-random a; preserves bc, de, hl
-Random:
+Random::
     push bc
     ld  a,[Seed]
     ld  b,a
@@ -633,84 +1217,14 @@ Random:
     inc a                       ; seed * 5 + 1
     ld  [Seed],a
     swap a                      ; use the better high bits
+    ld  b,a
+    ldh a,[rDIV]
+    xor b
     pop bc
     ret
 
-; \1 = index table, \2 = up row, \3 = mirrored down row
-MACRO WAVE_PASS
-    ld  hl,WaveHist
-    ld  de,WaveBuf + \2 * WAVE_W
-    ld  c,WAVE_W
-.col\@:
-    ld  a,[hl+]                 ; left sample
-    swap a
-    ld  b,a
-    ld  a,[hl+]                 ; right sample
-    or  b
-    push hl
-    ld  l,a
-    ld  h,HIGH(\1)
-    ld  a,[hl]                  ; tile offset for this pair
-    pop hl
-    ld  b,a
-    add WAVE_UP
-    ld  [de],a
-    push de
-    ld  a,e
-    add (\3 - \2) * WAVE_W
-    ld  e,a
-    jr  nc,.no_carry\@
-    inc d
-.no_carry\@:
-    ld  a,b
-    add WAVE_DN
-    ld  [de],a
-    pop de
-    inc de
-    dec c
-    jr  nz,.col\@
-ENDM
-
-RenderWave:
-    WAVE_PASS WaveOuterTab, 0, 3
-    WAVE_PASS WaveInnerTab, 1, 2
-    ret
-
-; ---------------------------------------------------------------------------
-; LED meters: lit up to the level, peak segment lighter
-
-RenderMeters:
-    ld  hl,MeterBuf
-    FOR CH, 4
-        ld  a,[Disp + CH]
-        ld  b,a
-        ld  a,[Peak + CH]
-        ld  c,a
-        ld  e,1
-.seg\@:
-        ld  a,b
-        cp  e
-        ld  a,SEG_ON
-        jr  nc,.put\@           ; level >= segment
-        ld  a,c
-        cp  e
-        ld  a,SEG_PEAK
-        jr  z,.put\@
-        ld  a,SEG_OFF
-.put\@:
-        ld  [hl+],a
-        inc e
-        ld  a,e
-        cp  SEGS + 1
-        jr  c,.seg\@
-    ENDR
-    ret
-
-; ---------------------------------------------------------------------------
-; Helpers
-
-; copy bc bytes from de to hl
-MemCopy:
+; copy bc bytes from de to hl (not VRAM while the LCD is on)
+MemCopy::
     ld  a,[de]
     ld  [hl+],a
     inc de
@@ -720,8 +1234,8 @@ MemCopy:
     jr  nz,MemCopy
     ret
 
-; fill bc bytes at hl with a
-MemFill:
+; fill bc bytes at hl with a (not VRAM while the LCD is on)
+MemFill::
     ld  d,a
 .loop
     ld  a,d
@@ -732,47 +1246,100 @@ MemFill:
     jr  nz,.loop
     ret
 
-Labels:
-    db  "PU1", "PU2", "WAV", "NOI"
+; VRAM while the LCD runs: wait until it is not drawing (mode 0 or 1; mode 2
+; follows at worst, VRAM is free then too) and write 2 bytes. bc must be even.
+; copy bc bytes from de to hl
+VramCopy::
+    di
+.wait
+    ldh a,[rSTAT]
+    and 2
+    jr  nz,.wait
+    ld  a,[de]
+    inc de
+    ld  [hl+],a
+    ld  a,[de]
+    inc de
+    ld  [hl+],a
+    ei
+    dec bc
+    dec bc
+    ld  a,b
+    or  c
+    jr  nz,VramCopy
+    ret
 
-AmpTab:                         ; combined level 0..60 -> round(sqrt(1.2 * level)), max 8
-    db  0, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6
-    db  6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
+; fill bc bytes at hl with e
+VramFill::
+    di
+.wait
+    ldh a,[rSTAT]
+    and 2
+    jr  nz,.wait
+    ld  a,e
+    ld  [hl+],a
+    ld  [hl+],a
+    ei
+    dec bc
+    dec bc
+    ld  a,b
+    or  c
+    jr  nz,VramFill
+    ret
 
-; Waveform tile offsets, indexed by (left << 4) | right with amplitudes 0..8
-; (2-pixel steps, 16 pixels per half). Each tile pair holds 0..4 steps per
-; 4-pixel column: "inner" rows touch the centre line, "outer" rows extend it.
-SECTION "wave_tables", ROM0, ALIGN[8]
-WaveInnerTab:
-    FOR I, 256
-        DEF TL = I >> 4
-        DEF TR = I & 15
-        IF TL > 4
-            REDEF TL = 4
-        ENDC
-        IF TR > 4
-            REDEF TR = 4
-        ENDC
-        db  TL * 5 + TR
-    ENDR
-WaveOuterTab:
-    FOR I, 256
-        DEF TL = (I >> 4) - 4
-        DEF TR = (I & 15) - 4
-        IF TL < 0
-            REDEF TL = 0
-        ENDC
-        IF TR < 0
-            REDEF TR = 0
-        ENDC
-        IF TL > 4
-            REDEF TL = 4
-        ENDC
-        IF TR > 4
-            REDEF TR = 4
-        ENDC
-        db  TL * 5 + TR
-    ENDR
+; [hl] = a; preserves bc, de, hl
+VramPut::
+    push af
+    di
+.wait
+    ldh a,[rSTAT]
+    and 2
+    jr  nz,.wait
+    pop af
+    ld  [hl],a
+    ei
+    ret
+
+; de = tile set (gfx bank): runs of count, VRAM address, count * 16 bytes
+LoadTiles::
+    UI_BANK GfxCommon
+.run
+    ld  a,[de]
+    inc de
+    and a
+    jr  z,.done
+    ld  l,a
+    ld  h,0
+    add hl,hl
+    add hl,hl
+    add hl,hl
+    add hl,hl
+    ld  b,h
+    ld  c,l
+    ld  a,[de]
+    inc de
+    ld  l,a
+    ld  a,[de]
+    inc de
+    ld  h,a
+    call VramCopy
+    jr  .run
+.done
+    UI_BANK SinTab
+    ret
+
+DmaRom:                         ; copied to HRAM
+LOAD "oam_dma", HRAM
+hOAMDMA::
+    ld  a,HIGH(ShadowOAM)
+    ldh [rDMA],a
+    ld  a,40
+.wait
+    dec a
+    jr  nz,.wait
+    ret
+ENDL
+DmaRomEnd:
 
 INCLUDE "gfx_data.inc"
 
@@ -781,25 +1348,66 @@ INCLUDE "gfx_data.inc"
 
 SECTION "ui_vars", WRAM0
 VarsStart:
-Frame:       ds 1
+Frame::      ds 1               ; +1 per frame drawn
 Seed:        ds 1
 PrevKeys:    ds 1
 ShownSong:   ds 1
-NameDirty:   ds 1
-WaveDirty:   ds 1
-MetersDirty: ds 1
+SongChanged:: ds 1              ; set on a new song; scenes may clear it
+NameDirty::  ds 1
+Scene::      ds 1
+NextScene:   ds 1
+SceneState:: ds 1
+FadePos:     ds 1
+FadeLevel::  ds 1
+AutoScene:   ds 1
+SceneTimer:  ds 2
+SceneUpdatePtr: ds 2
+ObpBase0::   ds 1               ; sprite palettes before fading
+ObpBase1::   ds 1
+RasterStart:: ds 1              ; first line with its own raster values (1-143)
+IF DEBUG_CPU
+LateCount:   ds 1
+DbgStart:    ds 1
+DbgMid:      ds 1
+DbgVbl:      ds 1
+DbgMax:      ds 5               ; common, scene, music, (late)
+ENDC
+TrigAcc:     ds 4               ; written by the VBlank ISR
 ChanState:                      ; per channel: PU1 PU2 WAV NOI
 Vol:         ds 4
 EnvCnt:      ds 4
-Disp:        ds 4
-Peak:        ds 4
+Disp::       ds 4               ; shown level 0-15
+Peak::       ds 4
 PeakHold:    ds 4
+Trig::       ds 4               ; 1 = note started this frame
+Pulse::      ds 4               ; level at the last note start, -1 per frame
+Energy::     ds 1               ; sum of Disp, 0-60
+Beat::       ds 1               ; > 0 on a beat: the jump in energy
+BeatGap:     ds 1
 ChanStateEnd:
-NameBuf:     ds NAME_LEN
-WaveHist:    ds WAVE_N
-WaveBuf:     ds WAVE_W * 4
-MeterBuf:    ds SEGS * 4
+NameBuf::    ds NAME_LEN
 VarsEnd:
 
+SECTION "shadow_oam", WRAM0, ALIGN[8]
+ShadowOAM::  ds 160
+
+SECTION "raster", WRAMX[RASTER_A]
+RasterTables: ds $800           ; RASTER_A, RASTER_B: SCX, SCY, BGP, LCDC pages
+
+SECTION "raster_resume", WRAMX, ALIGN[8]
+RasterResume:: ds 256           ; per line with LCDC_STOP: next run's first line
+
 SECTION "hram", HRAM
-hVBlank:     ds 1
+hReady::     ds 1               ; main loop: back buffer complete
+hFront::     ds 1               ; high byte of the shown raster buffer
+hBack::      ds 1               ; ... and of the one being drawn
+hUiBank::    ds 1               ; ROM bank the UI uses
+hInTick:     ds 1               ; the player is running
+hVbl:        ds 1               ; +1 per VBlank
+IF DEBUG_CPU
+hDbgT0:      ds 1
+hDbgMusic:   ds 1
+ENDC
+hObp0:       ds 1
+hObp1:       ds 1
+hSceneVBlank: ds 3              ; jp <scene's VBlank routine>

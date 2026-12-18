@@ -12,3 +12,10 @@ TITLE = MY ALBUM
 
 # Logo PNG (scaled to fit 160x56)
 # LOGO = assets/logo.png
+
+# First scene (1-5 or classic scope spectrum sunset cracktro), B switches live
+# SCENE = 1
+# Change scene by itself every N seconds (0 = off; SELECT toggles it)
+# AUTOSCENE = 0
+# Text of the CRACKTRO scroller (A-Z 0-9 ! . , ' : ? ( ) + * & # = - / and @ = heart)
+# SCROLLTEXT = HELLO FROM MY ALBUM ... GREETINGS TO EVERYONE

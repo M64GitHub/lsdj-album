@@ -1,8 +1,8 @@
 # lsdj-album
 
 Turn your [LSDj](https://www.littlesounddj.com) songs into a stand-alone **Game Boy album ROM**:
-your logo, your song names, a music visualizer, and your songs playing exactly as LSDj plays
-them, on a real Game Boy, a flash cart or an emulator.
+your logo, your song names, five demoscene-style visualizers, and your songs playing exactly as
+LSDj plays them, on a real Game Boy, a flash cart or an emulator.
 
 ![lsdj-album running on a DMG (emulated)](docs/demo.gif)
 
@@ -10,9 +10,12 @@ them, on a real Game Boy, a flash cart or an emulator.
   [lsdpack](https://github.com/M64GitHub/lsdpack) and replayed register write by register write.
 - **Works with current LSDj.** Tested with LSDj 9.3.9. This needed fixes in lsdpack, see below.
 - **Your logo.** Any small PNG is scaled up and converted to Game Boy tiles.
-- **A visualizer that follows the music.** LED meters for PU1, PU2, WAV and NOI, and a scrolling
-  waveform, computed from what the player actually sends to the sound chip.
-- **Album controls.** A = next song, B = previous song; songs move on by themselves when they end.
+- **Five scenes that follow the music**, switched live with B: LED meters and waveform, a big
+  mirrored oscilloscope, a pitch spectrum with a water reflection, a synthwave sunset, and a
+  cracktro with copper bars, tech-tech and a scroller. Starfield behind everything. All of it is
+  computed from what the player actually sends to the sound chip.
+- **Album controls.** A / RIGHT = next song, LEFT = previous song, B / DOWN = next scene,
+  UP = previous scene, SELECT = scenes change by themselves. Songs move on when they end.
 
 ## Quick start
 
@@ -33,6 +36,23 @@ On macOS with SameBoy installed, `make run` opens it.
 
 Your `.gb` and `.sav` are never modified: recording happens on copies in `work/`.
 
+## Scenes
+
+| # | Name | What it shows |
+|---|------|---------------|
+| 1 | `classic` | logo, LED meters per channel, a scrolling waveform; the logo sways and does a tech-tech wobble now and then (and when a song starts) |
+| 2 | `scope` | a big waveform, mirrored and smoothly scrolling, four squares that light up with PU1, PU2, WAV and NOI; the logo dips on beats |
+| 3 | `spectrum` | 20 bars from the notes the channels play (pitch → band), falling peaks, a rippling reflection; the logo flashes on beats |
+| 4 | `sunset` | a striped sun over a perspective grid; the grid runs faster when the music is louder, sun and horizon flash on beats |
+| 5 | `cracktro` | copper bars behind a tech-tech logo, one bar per channel, and a big scroller with a reflection |
+
+    make SCENE=sunset                 # start in scene 4 (number or name)
+    make AUTOSCENE=30                 # next scene every 30 s (SELECT turns it on and off)
+    make SCROLLTEXT="HELLO WORLD ... GREETINGS TO ..."   # the cracktro's text
+
+The scroller knows `A-Z 0-9 ! . , ' : ? ( ) + * & # = - /` and `@` (a heart). Lower case
+becomes upper case.
+
 ## Preparing your songs
 
 lsdpack records each song until LSDj stops playing, so **every song needs an `HFF` command
@@ -49,6 +69,29 @@ Tips:
   applies to every song in the build, so it is best for one-song ROMs: `ONLY=3 LENGTH=240`).
 - lsdpack starts each song from the top of the song screen, so a song should begin at row 00.
 
+### Songs from several saves
+
+lsdpack records the songs *saved in slots* of one save. A save that only holds LSDj's working
+song (for example a fresh conversion) shows "(none)" in `make songs`. `SAVES` takes the working
+song of each save instead, one slot each, in this order:
+
+    make ROM=lsdj9_4_2.gb SAVES="tune1.sav:TUNE1 tune2.sav:TUNE2" NAME=album LENGTH=180
+
+`ROM` is the LSDj to record with (with `SAVE` it defaults to the `.gb` next to the save).
+Names are up to 8 characters (A-Z, 0-9, x, space). The songs are packed into
+`work/NAME/album.sav` on every build, so a new version of a save is picked up; `make songs`
+lists them. The packing is `tools/lsdj_pack.py` (`python3 tools/lsdj_pack.py out.sav a.sav:NAME ...`
+makes a save you can open in LSDj); it compresses songs the way LSDj saves them, and LSDj's own
+loader reads them (that is what lsdpack does while recording).
+
+### More than one album
+
+Keep each album's settings in its own file and pick it with `CONFIG`:
+
+    make CONFIG=config-myalbum.mk run
+
+`config.mk` is the default; `config*.mk` files are ignored by git.
+
 ## Settings
 
 Put them in `config.mk` (copy [`config.mk.example`](config.mk.example); it is ignored by git) or
@@ -56,28 +99,37 @@ pass them on the command line.
 
 | Variable  | Default            | Meaning |
 |-----------|--------------------|---------|
-| `SAVE`    | (required)         | LSDj ROM + save, without extension |
+| `SAVE`    | (or `SAVES`)       | LSDj ROM + save, without extension |
+| `SAVES`   |                    | instead of `SAVE`: `file.sav:NAME ...`, the working song of each (needs `ROM`) |
+| `ROM`     | `SAVE`'s `.gb`     | the LSDj ROM to record with |
+| `CONFIG`  | `config.mk`        | file with the settings |
 | `SKIP`    |                    | song slots to leave out, e.g. `7 9` |
 | `ONLY`    |                    | record only this slot |
 | `LENGTH`  |                    | cut each song after this many seconds |
 | `NAME`    | `album`            | output file name (`NAME.gb`) and work folder |
 | `TITLE`   | `LSDJ ALBUM`       | title in the ROM header (up to 16 characters) |
 | `LOGO`    | `assets/logo.png`  | logo image |
+| `SCENE`   | `1`                | first scene: `1`-`5` or a name (see Scenes) |
+| `AUTOSCENE` | `0`              | seconds per scene when they change by themselves (0 = off) |
+| `SCROLLTEXT` |                 | text of the cracktro scroller |
+| `DEBUG`   | `0`                | `1`: CPU load on the name line instead of the song number |
 | `LSDPACK` | `lsdpack`          | lsdpack source folder (the submodule) |
 
-After changing `SKIP`, `ONLY` or `LENGTH`, run `make clean` (or use another `NAME`).
+Changing `ROM`, the save(s), `SKIP`, `ONLY` or `LENGTH` records the songs again by itself.
 
 ### Logo
 
-An 8-bit RGB or RGBA PNG. It is scaled up by the largest whole number that fits 160×56 pixels
-(the 48×18 example logo becomes 144×54), then reduced to the Game Boy's four shades by
-brightness; transparent pixels become black, the background colour. The logo can use about
-160 different 8×8 tiles.
+An 8-bit PNG (RGB, RGBA, grey or palette). A small logo is scaled up by the largest whole number
+that fits 160×56 pixels (the 48×18 example logo becomes 144×54); a bigger one is scaled down to
+fit (a 632×140 wordmark becomes 160×35). Then it is reduced to the Game Boy's four shades by
+brightness; transparent pixels become black, the background colour. The logo can use 127
+different 8×8 tiles; the build says how many it needs. Pixel art at its final size (or an exact
+multiple) looks best: scaling down blurs edges into the in-between shades.
 
 ## On a real Game Boy
 
 The ROM is an MBC5 cartridge image (no save RAM); its size depends on the songs, about
-1.5 KB per second of music. It is a DMG ROM; Game Boy Color and Advance run it in DMG mode. Songs are recorded on an emulated DMG, so they sound like on a DMG.
+1.5 KB per second of music, plus about 32 KB for the scenes. It is a DMG ROM; Game Boy Color and Advance run it in DMG mode. Songs are recorded on an emulated DMG, so they sound like on a DMG.
 Flash it with your cartridge's tool.
 
 ## How it works
@@ -87,9 +139,16 @@ Flash it with your cartridge's tool.
    registers, plus a marker for each step of LSDj's sound engine. The log is packed into ROM
    banks as assembly source.
 2. **Playback.** `player.s` (lsdpack's player) replays one step per timer interrupt, 360 times
-   per second, the same rate as LSDj on a DMG.
-3. **Screen.** `main.s` draws the logo, the song name (read from your save) and the visualizer.
-   It renders into RAM and copies to video memory during vertical blank.
+   per second, the same rate as LSDj on a DMG. LSDj's soft envelopes change a volume by writing
+   the same register many times in one step (up to 45 writes for a fade); the player writes such
+   bursts in one tight loop like LSDj does, so a step never takes longer than its 2.8 ms.
+3. **Screen.** `main.s` is the engine, `scenes.s` the five scenes. Every scanline has its own
+   scroll position, palette and tile bank, from tables the scenes fill in each frame: tech-tech,
+   mirrors, 3x stretched text, copper bars and gradients are all just per-line values. The LCD
+   interrupt writes them at the start of each line's horizontal blank; lines whose values don't
+   change are skipped (a small display list per scene), which keeps the interrupt to a third of
+   the CPU or less. Stars are sprites behind the background, so they pass behind the logo.
+   The player runs from the timer interrupt with interrupts enabled, so it never delays a line.
 4. **Visualizer.** Every sound register write the player makes also goes to `VizOnWrite`
    (end of `player.s`), which keeps a copy of all registers and tracks each channel's volume:
    - a new note starts at the volume in its envelope register;
@@ -98,8 +157,8 @@ Flash it with your cartridge's tool.
      volume by one); the same rules are applied to the meter;
    - hardware envelopes are stepped once per frame;
    - WAV shows how loud the wave channel's current waveform or drum-kit sample is.
-   The waveform is the combined level of all four channels, square-root scaled, with a
-   little randomness so it looks like audio.
+   The waveforms are the combined level of all four channels with a little randomness so they
+   look like audio; the spectrum maps each channel's period (and the noise clock) to a band.
 
 ### What had to change in lsdpack
 
@@ -119,18 +178,30 @@ with `lsdpack -d -t`.
     tools/gbshot/gbshot album.gb out 1200 300,600 A:400    # screenshots at frames 300 and 600, press A at 400
 
 It saves PNG screenshots, presses buttons and prints the audio level per second (zero means
-silence). `make demo` produces `docs/screenshot.png` and `docs/demo.gif` this way.
+silence). `make demo` produces `docs/screenshot.png` and `docs/demo.gif` (a tour of the scenes)
+this way.
+
+`make prof` runs each scene for about five seconds on a profiling build of the same emulator and
+lists where the CPU time goes (the idle time shows as `MainLoop`). `make ticks` checks the music:
+every one of the 360 player steps per second must happen (a lost one makes the song drag and the
+WAV channel's samples break up), and how late they start. `DEBUG=1` shows the load on the Game
+Boy itself, on the song name line.
 
 ## Files
 
 | Path | What |
 |------|------|
-| `main.s` | screen, visualizer, controls |
+| `main.s` | engine: raster interrupt, scene changes and fades, levels, controls |
+| `scenes.s` | the five scenes, stars, logo effects |
+| `ui.inc` | constants both share |
 | `player.s` | lsdpack's player + visualizer hooks + auto-advance |
-| `tools/mkgfx.py` | logo, font, waveform and meter tiles |
+| `tools/mkgfx.py` | logo, font, sprite and scene tiles |
+| `tools/mktables.py` | sine, fade, pitch-to-band and perspective tables |
+| `tools/mkconfig.py` | SCENE, AUTOSCENE, SCROLLTEXT, DEBUG for the assembler |
 | `tools/mknames.py` | song names from the save |
+| `tools/lsdj_pack.py` | one save from the working songs of several saves |
 | `tools/lsdj_songs.py`, `lsdj_song_info.py`, `lsdj_drop.py` | read and filter LSDj saves |
-| `tools/gbshot/` | headless test runner, contact sheets, GIF maker |
+| `tools/gbshot/` | headless test runner, contact sheets, GIF maker, profiler |
 | `lsdpack/` | the lsdpack fork (submodule) |
 
 ## Credits

@@ -7,9 +7,10 @@ gen/
 *.sym
 *.o
 tools/gbshot/gbshot
+tools/gbshot/gbprof
 
 # never commit LSDj ROMs or saves (yours or anyone's)
 *.sav
 
-# local settings
-config.mk
+# local settings (config.mk, config-<album>.mk)
+config*.mk

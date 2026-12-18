@@ -7,18 +7,37 @@
 #   make SAVE=... info SLOT=3      song structure + where its HFF commands are
 #   make SAVE=... ONLY=3 LENGTH=240 NAME=song3   one song, cut after 240 s
 #   make SAVE=... demo             docs/screenshot.png + docs/demo.gif (headless)
+#   make SAVE=... prof             CPU time per routine in each scene (headless)
+#   make SAVE=... ticks            music tick timing in each scene: lost or late ticks
+#   make SAVE=... SCENE=sunset     start in another scene (1-5 or classic scope
+#                                  spectrum sunset cracktro); B switches live
+#   make SAVE=... AUTOSCENE=30     change scene every 30 s (SELECT toggles)
+#   make SAVE=... SCROLLTEXT="HELLO WORLD"   text of the CRACKTRO scroller
+#   make ROM=lsdj.gb SAVES="a.sav:SONG1 b.sav:SONG2"   working songs of several saves
+#   make CONFIG=config-other.mk    settings from another file than config.mk
 #   make clean
 #
 # SAVE is your LSDj ROM + save without extension: path/to/lsdj means
-# path/to/lsdj.gb and path/to/lsdj.sav. Put your settings in config.mk
-# (see config.mk.example) instead of typing them every time.
+# path/to/lsdj.gb and path/to/lsdj.sav; ROM=path/to/lsdj.gb records with
+# another LSDj. SAVES instead takes the working song of each save (e.g. fresh
+# swm2lsdj conversions) and packs them into slots (tools/lsdj_pack.py); it
+# needs ROM. Put your settings in config.mk (see config.mk.example) instead of
+# typing them every time; one file per album with CONFIG.
 #
-# Songs must end with an HFF command, or set LENGTH. Changing SKIP, ONLY or
-# LENGTH needs `make clean` (or a different NAME).
+# Songs must end with an HFF command, or set LENGTH. Changing ROM, the
+# save(s), SKIP, ONLY or LENGTH records the songs again.
 
--include config.mk
+CONFIG  ?= config.mk
+-include $(CONFIG)
+ifneq ($(CONFIG),config.mk)
+  ifeq ($(wildcard $(CONFIG)),)
+    $(error CONFIG=$(CONFIG): no such file)
+  endif
+endif
 
 SAVE    ?=
+SAVES   ?=
+ROM     ?= $(if $(strip $(SAVES)),,$(SAVE).gb)
 SKIP    ?=
 ONLY    ?=
 LENGTH  ?=
@@ -26,12 +45,21 @@ NAME    ?= album
 TITLE   ?= LSDJ ALBUM
 LOGO    ?= assets/logo.png
 LSDPACK ?= lsdpack
+SCENE   ?= 1
+AUTOSCENE ?= 0
+SCROLLTEXT ?=
+DEBUG   ?= 0
 
-ifeq ($(strip $(SAVE)),)
-  ifneq ($(filter-out clean lsdpack gbshot,$(or $(MAKECMDGOALS),all)),)
-    $(error Set SAVE=path/to/lsdj (your LSDj ROM and save, without .gb/.sav), on the command line or in config.mk)
+ifneq ($(filter-out clean lsdpack gbshot gbprof,$(or $(MAKECMDGOALS),all)),)
+  ifeq ($(strip $(SAVE)$(SAVES)),)
+    $(error Set SAVE=path/to/lsdj (your LSDj ROM and save, without .gb/.sav) or SAVES, on the command line or in config.mk)
+  endif
+  ifeq ($(strip $(ROM)),)
+    $(error SAVES needs ROM=path/to/lsdj.gb (the LSDj to record with))
   endif
 endif
+# the save lsdpack records: SAVE's, or one packed from SAVES' working songs
+SAVE_FILES := $(if $(strip $(SAVES)),$(foreach s,$(SAVES),$(firstword $(subst :, ,$(s)))),$(SAVE).sav)
 
 ALL_SLOTS := $(shell seq 1 32)
 ifneq ($(ONLY),)
@@ -39,14 +67,16 @@ ifneq ($(ONLY),)
 endif
 FLAGS   := -d -t $(if $(LENGTH),-l $(LENGTH))
 W       := work/$(NAME)
-GEN     := gen/gfx_const.inc gen/gfx_data.inc
+ALBUM_SAV := $(if $(strip $(SAVES)),$(W)/album.sav,$(SAVE).sav)
+GEN     := $(W)/gfx_const.inc $(W)/gfx_data.inc $(W)/tables.inc
 LSDPACK_BIN := $(LSDPACK)/build/lsdpack
 GBSHOT  := tools/gbshot/gbshot
+GBPROF  := tools/gbshot/gbprof
 GAMBATTE := $(LSDPACK)/libgambatte
 
 all: $(NAME).gb
 
-$(NAME).gb: $(W)/main.o $(W)/player.o $(W)/songs.o $(W)/names.o
+$(NAME).gb: $(W)/main.o $(W)/scenes.o $(W)/player.o $(W)/songs.o $(W)/names.o
 	rgblink -o $@ -m $(NAME).map -n $(NAME).sym $^
 	rgbfix -v -m 0x19 -p 0xFF -t "$(TITLE)" $@
 
@@ -60,37 +90,57 @@ $(LSDPACK_BIN): $(LSDPACK_SRC)
 	cmake --build $(LSDPACK)/build --target lsdpack
 	touch $@
 
-# --- graphics from the logo ---
-$(GEN): $(LOGO) tools/mkgfx.py
-	mkdir -p gen
-	python3 -I tools/mkgfx.py "$(LOGO)" gen
+# --- graphics from the logo (again when LOGO names another file), lookup tables ---
+$(W)/gfx_const.inc $(W)/gfx_data.inc: $(LOGO) $(W)/logo.txt tools/mkgfx.py
+	python3 -I tools/mkgfx.py "$(LOGO)" $(W)
+$(W)/logo.txt: FORCE
+	@mkdir -p $(W)
+	@echo "$(LOGO)" | cmp -s - $@ || echo "$(LOGO)" > $@
+$(W)/tables.inc: tools/mktables.py
+	@mkdir -p $(W)
+	python3 -I tools/mktables.py $(W)
+
+# --- scene settings: rewritten only when they change ---
+$(W)/config.inc: FORCE
+	mkdir -p $(W)
+	python3 -I tools/mkconfig.py $@ "$(SCENE)" "$(AUTOSCENE)" "$(DEBUG)" "$(SCROLLTEXT)"
+FORCE:
 
 # --- record the songs (on copies: lsdpack's emulator writes the .sav back) ---
-# a new lsdpack records differently, so it re-records too
-$(W)/songs.s: $(SAVE).gb $(SAVE).sav tools/mknames.py tools/lsdj_drop.py $(LSDPACK_BIN)
+# again when ROM, the save(s), SKIP, ONLY or LENGTH change, or lsdpack does
+$(W)/source.txt: FORCE
+	@mkdir -p $(W)
+	@printf '%s\n' "$(ROM)" "$(SAVE)" "$(SAVES)" "$(SKIP)" "$(LENGTH)" | cmp -s - $@ || \
+	 printf '%s\n' "$(ROM)" "$(SAVE)" "$(SAVES)" "$(SKIP)" "$(LENGTH)" > $@
+$(W)/album.sav: $(SAVE_FILES) $(W)/source.txt tools/lsdj_pack.py
+	rm -f $@
+	python3 -I tools/lsdj_pack.py $@ $(SAVES)
+$(W)/songs.s: $(ROM) $(ALBUM_SAV) $(W)/source.txt tools/mknames.py tools/lsdj_drop.py $(LSDPACK_BIN)
 	mkdir -p $(W) && rm -f $(W)/songs.* $(W)/names.*
-	cp "$(SAVE).gb" $(W)/songs.gb
-	python3 -I tools/lsdj_drop.py "$(SAVE).sav" $(W)/songs.sav $(SKIP)
+	cp "$(ROM)" $(W)/songs.gb
+	python3 -I tools/lsdj_drop.py "$(ALBUM_SAV)" $(W)/songs.sav $(SKIP)
 	python3 -I tools/mknames.py $(W)/songs.sav $(W)/names.asm
 	cd $(W) && "$(abspath $(LSDPACK_BIN))" $(FLAGS) songs.gb
 
 $(W)/songs.o: $(W)/songs.s
 	rgbasm -o $@ $<
 $(W)/names.o: $(W)/songs.s $(GEN)
-	rgbasm -I gen -o $@ $(W)/names.asm
+	rgbasm -I $(W) -o $@ $(W)/names.asm
 $(W)/player.o: player.s | $(W)/songs.s
 	rgbasm -Wall -o $@ $<
-$(W)/main.o: main.s $(GEN) | $(W)/songs.s
-	rgbasm -Wall -I gen -o $@ $<
+$(W)/main.o: main.s ui.inc $(GEN) $(W)/config.inc | $(W)/songs.s
+	rgbasm -Wall -I $(W) -o $@ $<
+$(W)/scenes.o: scenes.s ui.inc $(GEN) $(W)/config.inc | $(W)/songs.s
+	rgbasm -Wall -I $(W) -o $@ $<
 
 run: $(NAME).gb
 	open -a SameBoy $(NAME).gb
 
-songs:
-	@python3 -I tools/lsdj_songs.py "$(SAVE).sav"
+songs: $(if $(strip $(SAVES)),$(ALBUM_SAV))
+	@python3 -I tools/lsdj_songs.py "$(ALBUM_SAV)"
 
-info:
-	@python3 -I tools/lsdj_song_info.py "$(SAVE).sav" $(SLOT)
+info: $(if $(strip $(SAVES)),$(ALBUM_SAV))
+	@python3 -I tools/lsdj_song_info.py "$(ALBUM_SAV)" $(SLOT)
 
 # --- headless test runner (Gambatte from the lsdpack submodule) ---
 gbshot: $(GBSHOT)
@@ -100,16 +150,48 @@ $(GBSHOT): tools/gbshot/gbshot.cpp | $(LSDPACK_BIN)
 	    $(GAMBATTE)/src/file/file.cpp $(wildcard $(GAMBATTE)/src/mem/*.cpp) \
 	    $(wildcard $(GAMBATTE)/src/sound/*.cpp) $(wildcard $(GAMBATTE)/src/video/*.cpp) -lz
 
-# README pictures: one screenshot, and 4 s of animation (every 2nd frame, 30 fps)
-DEMO_START := 600
-DEMO_FRAMES := $(shell seq $(DEMO_START) 2 $$(($(DEMO_START) + 238)) | paste -sd, -)
+# profiler (development): Gambatte with a patched cpu.cpp, see tools/gbshot/gbprof.cpp
+gbprof: $(GBPROF)
+$(GBPROF): tools/gbshot/gbprof.cpp tools/gbshot/patch_cpu.py | $(LSDPACK_BIN)
+	mkdir -p work
+	python3 -I tools/gbshot/patch_cpu.py $(GAMBATTE)/src/cpu.cpp work/cpu_prof.cpp
+	c++ -std=c++14 -O2 -w -DHAVE_STDINT_H -I$(GAMBATTE)/common -I$(GAMBATTE)/include \
+	    -I$(GAMBATTE)/src -I$(GAMBATTE)/src/mem -o $@ $< work/cpu_prof.cpp \
+	    $(filter-out %/cpu.cpp,$(wildcard $(GAMBATTE)/src/*.cpp)) $(GAMBATTE)/src/file/file.cpp \
+	    $(wildcard $(GAMBATTE)/src/mem/*.cpp) $(wildcard $(GAMBATTE)/src/sound/*.cpp) \
+	    $(wildcard $(GAMBATTE)/src/video/*.cpp) -lz
+
+# each scene for ~5 s (B moves on every 400 frames): where the CPU time goes;
+# MainLoop is the idle time (its halt)
+prof: $(NAME).gb $(GBPROF)
+	@for i in 0 1 2 3 4; do \
+	    b=""; k=1; while [ $$k -le $$i ]; do b="$$b B:$$((k * 400))"; k=$$((k + 1)); done; \
+	    $(GBPROF) $(NAME).gb $$((i * 400 + 385)) $$((i * 400 + 60)) $$((i * 400 + 380)) $$b > $(W)/prof$$i.txt; \
+	    echo "--- scene $$((i + 1))"; python3 -I tools/gbshot/profreport.py $(W)/prof$$i.txt $(NAME).sym 320 $${TOP:-8}; \
+	done
+
+# each scene for ~25 s: are music ticks lost (the song drags, WAV samples break
+# up) or late? (tools/gbshot/ticks.py)
+ticks: $(NAME).gb $(GBPROF)
+	@for i in 0 1 2 3 4; do \
+	    b=""; k=1; while [ $$k -le $$i ]; do b="$$b B:$$((k * 60))"; k=$$((k + 1)); done; \
+	    GBPROF_TICKS=1 $(GBPROF) $(NAME).gb 1800 0 0 $$b > $(W)/ticks$$i.txt; \
+	    python3 -I tools/gbshot/ticks.py $(W)/ticks$$i.txt "scene $$((i + 1))" 5; \
+	done
+
+# README pictures: a screenshot, and a tour of the scenes (each DEMO_SCENE
+# frames, B in between; every 2nd frame, 30 fps)
+DEMO_START := 420
+DEMO_SCENE := 180
+DEMO_FRAMES := $(shell seq $(DEMO_START) 2 $$(($(DEMO_START) + 5 * $(DEMO_SCENE) - 2)) | paste -sd, -)
+DEMO_KEYS := $(foreach k,1 2 3 4,B:$$(($(DEMO_START) + $(k) * $(DEMO_SCENE))))
 demo: $(NAME).gb $(GBSHOT)
 	rm -rf $(W)/shots && mkdir -p $(W)/shots docs
-	$(GBSHOT) $(NAME).gb $(W)/shots $$(($(DEMO_START) + 240)) $(DEMO_FRAMES) > /dev/null
-	cp $(W)/shots/f$$(printf %05d $(DEMO_START)).png docs/screenshot.png
+	$(GBSHOT) $(NAME).gb $(W)/shots $$(($(DEMO_START) + 5 * $(DEMO_SCENE))) $(DEMO_FRAMES) $(DEMO_KEYS) > /dev/null
+	cp $(W)/shots/f$$(printf %05d $$(($(DEMO_START) + 120))).png docs/screenshot.png
 	python3 -I tools/gbshot/gif.py docs/demo.gif 2 $(W)/shots/f*.png
 
 clean:
 	rm -rf work gen *.gb *.map *.sym
 
-.PHONY: all lsdpack run songs info gbshot demo clean
+.PHONY: all lsdpack run songs info gbshot gbprof prof ticks demo clean FORCE
