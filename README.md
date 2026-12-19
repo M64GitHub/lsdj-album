@@ -123,6 +123,7 @@ pass them on the command line.
 | `LOGO`    | `assets/logo.png`  | logo image |
 | `SCENE`   | `1`                | first scene: `1`-`5` or a name (see Scenes) |
 | `AUTOSCENE` | `0`              | seconds per scene when they change by themselves (0 = off) |
+| `AUTOSTART` | `1`              | `0`: scenes don't change by themselves at the start; SELECT turns it on (every `AUTOSCENE` seconds, 20 if 0) |
 | `SCROLLTEXT` |                 | text of the cracktro scroller |
 | `LOGOGRAD` |                   | logo bands, `line:steps ...`: from that logo line (2-62) the logo's brightest colour is that many shades darker (raster palette, about 3 % CPU) |
 | `DEBUG`   | `0`                | `1`: CPU load on the name line instead of the song number |
@@ -233,7 +234,7 @@ on the Game Boy itself, on the song name line.
 | `tools/timedpack.py` | LSDj register logs (`lsdpack -r`) to the player's stream |
 | `tools/mkgfx.py` | logo, font, sprite and scene tiles |
 | `tools/mktables.py` | sine, fade, pitch-to-band and perspective tables |
-| `tools/mkconfig.py` | SCENE, AUTOSCENE, SCROLLTEXT, LOGOGRAD, DEBUG for the assembler |
+| `tools/mkconfig.py` | SCENE, AUTOSCENE, AUTOSTART, SCROLLTEXT, LOGOGRAD, DEBUG for the assembler |
 | `tools/mknames.py` | song names from the save |
 | `tools/lsdj_pack.py` | one save from the working songs of several saves |
 | `tools/lsdj_songs.py`, `lsdj_song_info.py`, `lsdj_drop.py` | read and filter LSDj saves |
