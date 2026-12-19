@@ -15,6 +15,7 @@
 #                                  spectrum sunset cracktro); B switches live
 #   make SAVE=... AUTOSCENE=30     change scene every 30 s (SELECT toggles)
 #   make SAVE=... SCROLLTEXT="HELLO WORLD"   text of the CRACKTRO scroller
+#   make SAVE=... LOGOGRAD="20:1 38:2"   logo bands: colour 3 darker from those lines on
 #   make ROM=lsdj.gb SAVES="a.sav:SONG1 b.sav:SONG2"   working songs of several saves
 #   make CONFIG=config-other.mk    settings from another file than config.mk
 #   make clean
@@ -52,6 +53,7 @@ LSDPACK ?= lsdpack
 SCENE   ?= 1
 AUTOSCENE ?= 0
 SCROLLTEXT ?=
+LOGOGRAD ?=
 DEBUG   ?= 0
 
 ifneq ($(filter-out clean lsdpack gbshot gbprof,$(or $(MAKECMDGOALS),all)),)
@@ -109,7 +111,7 @@ $(W)/tables.inc: tools/mktables.py
 # --- scene settings: rewritten only when they change ---
 $(W)/config.inc: FORCE
 	mkdir -p $(W)
-	python3 -I tools/mkconfig.py $@ "$(SCENE)" "$(AUTOSCENE)" "$(DEBUG)" "$(SCROLLTEXT)"
+	python3 -I tools/mkconfig.py $@ "$(SCENE)" "$(AUTOSCENE)" "$(DEBUG)" "$(SCROLLTEXT)" "$(LOGOGRAD)"
 FORCE:
 
 # --- record the songs: every register write LSDj makes, with its CPU cycle

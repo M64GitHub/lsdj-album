@@ -20,6 +20,10 @@ for L in range(4):
     pages.append(("FadeLUT" if L == 0 else None, f"fade {L}",
                   [sum(min(3, ((p >> (2 * k)) & 3) + L) << (2 * k) for k in range(4)) for p in range(256)]))
 
+# Dark3LUT: 4 pages, page L darkens colour 3 of a palette byte by L steps (logo bands)
+for L in range(4):
+    pages.append(("Dark3LUT" if L == 0 else None, f"colour 3 darker by {L}",
+                  [(p & 0x3F) | min(3, (p >> 6) + L) << 6 for p in range(256)]))
 # Spectrum: 20 bands over C2..C8 (72 semitones, 3.6 per band), indexed by period >> 3
 def band_of(freq):
     n = 12 * math.log2(freq / 65.41)

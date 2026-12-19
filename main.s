@@ -650,8 +650,58 @@ RasterDefaults:
     xor a
     jp  MemFill
 
+    IF LOGO_GRAD
+; Logo bands (LOGOGRAD): from each band's first line on, colour 3 (the logo's
+; brightest) is a few shades darker on the logo lines. While the logo lines are
+; static (RasterStart = LOGO_LINES) each band is a display-list pause, one
+; interrupt per band; with tech-tech or zoom every line is written anyway and
+; the pauses are off.
+MACRO LOGO_BAND ; first line, shades, end line
+    BACK T_BGP, \1
+    ld  d,HIGH(Dark3LUT) + (\2)
+    bit 6,b
+    jr  z,.lines\@
+    ld  e,[hl]                  ; paused: the band shows its first line's values
+    ld  a,[de]
+    call Fill144End - ((\3) - (\1))
+    jp  .marks\@
+.lines\@
+    REPT (\3) - (\1)
+        ld  e,[hl]
+        ld  a,[de]
+        ld  [hl+],a
+    ENDR
+.marks\@
+    ldh a,[hBack]
+    add T_LCDC
+    ld  h,a
+    ld  l,\1
+    ld  a,[hl]
+    and ~LCDC_STOP
+    or  b
+    ld  [hl],a
+    ld  a,\3
+    ld  [RasterResume + (\1)],a   ; (read only on a line with LCDC_STOP)
+ENDM
+LogoBands:
+    ld  b,0
+    ld  a,[RasterStart]
+    cp  LOGO_LINES
+    jr  nz,.bands
+    ld  b,LCDC_STOP
+    ld  a,LOGO_GRAD_FIRST
+    ld  [RasterStart],a
+.bands
+    LOGO_GRAD_TABLE
+    ret
+
+    ENDC
+
 ; Last step of a frame: fade the back buffer's palettes, line 144 = line 0
 FinishFrame:
+    IF LOGO_GRAD
+        call LogoBands
+    ENDC
     ld  a,[FadeLevel]
     and a
     jr  z,.no_fade

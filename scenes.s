@@ -72,7 +72,7 @@ Fill144:
     REPT 144
         ld  [hl+],a
     ENDR
-Fill144End:
+Fill144End::
     ret
 
 ; copy bc bytes from de into both raster buffers at hl = page * 256 + line

@@ -55,6 +55,7 @@ Your `.gb` and `.sav` are never modified: recording happens on copies in `work/`
     make SCENE=sunset                 # start in scene 4 (number or name)
     make AUTOSCENE=30                 # next scene every 30 s (SELECT turns it on and off)
     make SCROLLTEXT="HELLO WORLD ... GREETINGS TO ..."   # the cracktro's text
+    make LOGOGRAD="19:1 37:2"         # logo in bands: darker from logo line 19, darker still from 37
 
 The scroller knows `A-Z 0-9 ! . , ' : ? ( ) + * & # = - /` and `@` (a heart). Lower case
 becomes upper case.
@@ -119,6 +120,7 @@ pass them on the command line.
 | `SCENE`   | `1`                | first scene: `1`-`5` or a name (see Scenes) |
 | `AUTOSCENE` | `0`              | seconds per scene when they change by themselves (0 = off) |
 | `SCROLLTEXT` |                 | text of the cracktro scroller |
+| `LOGOGRAD` |                   | logo bands, `line:steps ...`: from that logo line (2-62) the logo's brightest colour is that many shades darker (raster palette, about 3 % CPU) |
 | `DEBUG`   | `0`                | `1`: CPU load on the name line instead of the song number |
 | `LSDPACK` | `lsdpack`          | lsdpack source folder (the submodule) |
 
@@ -220,7 +222,7 @@ shows the load on the Game Boy itself, on the song name line.
 | `tools/timedpack.py` | LSDj register logs (`lsdpack -r`) to the player's stream |
 | `tools/mkgfx.py` | logo, font, sprite and scene tiles |
 | `tools/mktables.py` | sine, fade, pitch-to-band and perspective tables |
-| `tools/mkconfig.py` | SCENE, AUTOSCENE, SCROLLTEXT, DEBUG for the assembler |
+| `tools/mkconfig.py` | SCENE, AUTOSCENE, SCROLLTEXT, LOGOGRAD, DEBUG for the assembler |
 | `tools/mknames.py` | song names from the save |
 | `tools/lsdj_pack.py` | one save from the working songs of several saves |
 | `tools/lsdj_songs.py`, `lsdj_song_info.py`, `lsdj_drop.py` | read and filter LSDj saves |
