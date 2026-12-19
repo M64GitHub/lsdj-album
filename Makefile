@@ -6,6 +6,7 @@
 #   make SAVE=... songs            list the songs in the save
 #   make SAVE=... info SLOT=3      song structure + where its HFF commands are
 #   make SAVE=... ONLY=3 LENGTH=240 NAME=song3   one song, cut after 240 s
+#   make SAVE=... LENGTH="142 180"    each song its own length (album order)
 #   make SAVE=... demo             docs/screenshot.png + docs/demo.gif (headless)
 #   make SAVE=... prof             CPU time per routine in each scene (headless)
 #   make SAVE=... timing           music timing in each scene against LSDj's own
@@ -25,8 +26,10 @@
 # needs ROM. Put your settings in config.mk (see config.mk.example) instead of
 # typing them every time; one file per album with CONFIG.
 #
-# Songs must end with an HFF command, or set LENGTH. Changing ROM, the
-# save(s), SKIP, ONLY or LENGTH records the songs again.
+# Songs must end with an HFF command, or set LENGTH: seconds for every song, or
+# a list with one value per song in album order (the last one also for any
+# songs after it). Changing ROM, the save(s), SKIP, ONLY or LENGTH records the
+# songs again.
 
 CONFIG  ?= config.mk
 -include $(CONFIG)
@@ -66,7 +69,9 @@ ALL_SLOTS := $(shell seq 1 32)
 ifneq ($(ONLY),)
   SKIP := $(filter-out $(ONLY),$(ALL_SLOTS))
 endif
-FLAGS   := -d -t $(if $(LENGTH),-l $(LENGTH))
+# lsdpack records every song for the longest LENGTH; timedpack cuts each to its own
+LENGTH_MAX := $(if $(strip $(LENGTH)),$(shell printf '%s\n' $(LENGTH) | sort -n | tail -1))
+FLAGS   := -d -t $(if $(LENGTH_MAX),-l $(LENGTH_MAX))
 W       := work/$(NAME)
 ALBUM_SAV := $(if $(strip $(SAVES)),$(W)/album.sav,$(SAVE).sav)
 GEN     := $(W)/gfx_const.inc $(W)/gfx_data.inc $(W)/tables.inc
@@ -126,7 +131,7 @@ $(W)/raw/songs.stamp: $(ROM) $(ALBUM_SAV) $(W)/source.txt tools/mknames.py tools
 	cd $(W)/raw && "$(abspath $(LSDPACK_BIN))" -r $(FLAGS) songs.gb
 	touch $@
 $(W)/songs.asm: $(W)/raw/songs.stamp tools/timedpack.py
-	python3 -I tools/timedpack.py $@ $(W)/raw/songs-*.txt
+	python3 -I tools/timedpack.py $(if $(strip $(LENGTH)),--lengths "$(strip $(LENGTH))") $@ $(W)/raw/songs-*.txt
 
 $(W)/songs.o: $(W)/songs.asm
 	rgbasm -o $@ $<

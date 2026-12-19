@@ -71,8 +71,9 @@ Tips:
 
 - Make a copy of your save that holds just the album's songs, or leave slots out with
   `SKIP="2 5"`.
-- A song without `HFF` can be cut instead: `LENGTH=240` stops recording after 240 seconds (it
-  applies to every song in the build, so it is best for one-song ROMs: `ONLY=3 LENGTH=240`).
+- A song without `HFF` can be cut instead: `LENGTH=240` cuts every song after 240 seconds, and
+  `LENGTH="142 180"` gives each song its own length, in album order (the last value also counts
+  for any songs after it). Songs are recorded for the longest one and cut to the exact time.
 - lsdpack starts each song from the top of the song screen, so a song should begin at row 00.
 
 ### Songs from several saves
@@ -111,7 +112,7 @@ pass them on the command line.
 | `CONFIG`  | `config.mk`        | file with the settings |
 | `SKIP`    |                    | song slots to leave out, e.g. `7 9` |
 | `ONLY`    |                    | record only this slot |
-| `LENGTH`  |                    | cut each song after this many seconds |
+| `LENGTH`  |                    | cut songs after this many seconds: one value, or one per song |
 | `NAME`    | `album`            | output file name (`NAME.gb`) and work folder |
 | `TITLE`   | `LSDJ ALBUM`       | title in the ROM header (up to 16 characters) |
 | `LOGO`    | `assets/logo.png`  | logo image |

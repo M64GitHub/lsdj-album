@@ -1,7 +1,9 @@
 # timedpack: LSDj register logs (lsdpack -r) -> a timed register stream for
 # timedplay.s, which writes every register at the time LSDj wrote it.
 #
-# usage: timedpack.py out.asm songs-1.txt [songs-2.txt ...]
+# usage: timedpack.py [--lengths "S1 S2 ..."] out.asm songs-1.txt [songs-2.txt ...]
+#   --lengths: cut song k after Sk seconds (the last value also for any songs
+#   after it); lsdpack -l recorded them all for the longest
 #
 # lsdpack -r logs each write with the CPU cycle (4194304 Hz) it happened at.
 # Writes closer than BLOCK_GAP cycles are one block (LSDj's straight-line
@@ -172,13 +174,21 @@ class Packer:
 
 
 def main():
-    out = sys.argv[1]
+    args = sys.argv[1:]
+    lengths = []
+    if args[0] == "--lengths":
+        lengths = [float(x) for x in args[1].split()]
+        args = args[2:]
+    out = args[0]
     # songs-N.txt from lsdpack -r: in song order (N), not in the shell's order
-    logs = sorted(sys.argv[2:], key=lambda p: int(re.search(r'-(\d+)\.txt$', p).group(1)))
+    logs = sorted(args[1:], key=lambda p: int(re.search(r'-(\d+)\.txt$', p).group(1)))
     p = Packer()
     songs = []
-    for path in logs:
+    for k, path in enumerate(logs):
         writes = read_log(path)
+        if lengths:
+            cut = lengths[min(k, len(lengths) - 1)] * 4194304
+            writes = [w for w in writes if w[0] - writes[0][0] < cut]
         start, secs = p.song(writes)
         songs.append(start)
         print(f"{path}: {len(writes)} writes, {secs:.1f} s")
