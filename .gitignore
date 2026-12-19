@@ -17,3 +17,6 @@ config*.mk
 
 # A/B listening material (holds other people's songs): local only, never in git
 abtest/
+
+# blog post drafts, figures and their tools: local only until published
+blogpost/
