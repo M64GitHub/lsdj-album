@@ -4,8 +4,8 @@ lsdj-album plays LSDj songs from a recording of LSDj's sound register writes. Un
 2026 it used [lsdpack](https://github.com/jkotlinski/lsdpack)'s format and player, which replay
 the writes one LSDj sound-engine step at a time. This document describes what that loses with
 LSDj 9.x, how it shows up in the sound, and the replacement: a packer and player that write every
-register at the CPU cycle LSDj wrote it (to one timer step, 64 cycles), measured against LSDj
-itself.
+register at the CPU cycle LSDj wrote it (note triggers and pitch writes to the exact cycle, the
+rest close behind), measured against LSDj itself.
 
 All cycle counts are T-cycles of the DMG (4,194,304 Hz); an M-cycle is 4 of them. Numbers come
 from Gambatte (the emulator core inside lsdpack) running LSDj 9.4.2 on an emulated DMG, and from
@@ -135,14 +135,18 @@ ROM0:
 | `$00 d` | end of group; the next one is due d steps (of 64 cycles) after this one |
 | `$01` | continue at `$4000` of the next bank |
 | `$02` | end of song |
-| `$03 wl wh m51 d33 d34 v51 r33 r34` | LSDj 9.x wave reload (2.1); waveform number w |
+| `$03 wl wh m51 n d d33 d34 v51 r33 r34` | LSDj 9.x wave reload (2.1, 3.4); waveform number w, trigger timed (3.7) |
 | `$04 n` | wait until the group is n steps old |
 | `$05 reg n v1 … vn` | n writes to one register (soft-envelope runs), n = 2-255 |
+| `$06 n d reg v1 v2` | timed pair (3.7): reg = v1, 44 cycles later reg+1 = v2 (NRx3, NRx4) |
+| `$07 n d reg val` | timed write (3.7): a pitch write or trigger on its own |
+| `$08 n d reg v1 v2` | timed pair, 16 cycles apart (the wave channel's pitch changes) |
 
 The reload command is only used when the full sequence of 2.1 appears inside one block; the
 waveforms are stored once (the test song: 1,965 reloads of 14 different waveforms). Totals for
-the test song: 26,164 groups, 24,873 empty groups, 4,418 waits, 7,883 bursts (54,507 writes),
-320 KB of stream, about 2.2 KB per second.
+the test song: 24,119 groups, 24,792 empty groups, 1,745 groups merged into the one before (3.7),
+15,024 waits, 11,301 timed pairs, 50 timed writes, 7,883 bursts (54,507 writes), 341 KB of stream,
+about 2.4 KB per second.
 
 ### 3.3 The scheduler
 
@@ -211,37 +215,12 @@ and 256 steps are lost. The player must keep up: see 4.
 
 ### 3.4 The wave reload
 
-```asm
-.reload:                ; $03 wl wh m51 d33 d34 v51 r33 r34
-    ...                 ; NR51 = m51, NR30 = 0, 16 bytes of waveform to $FF30-$FF3F
-    ld  a,[hl+]
-    ld  [TpTmp],a       ; NR33: dummy pitch
-    ld  a,[hl+]
-    ld  b,a             ; NR34: dummy pitch + trigger
-    ld  a,[hl+]
-    ld  c,a             ; NR51
-    ld  a,[hl+]
-    ld  d,a             ; NR33: real pitch
-    ld  a,[hl+]
-    ld  e,a             ; NR34: real pitch
-    ld  a,$80
-    ldh [$FF1A],a       ; NR30 on
-    di
-    ld  a,[TpTmp]
-    ldh [$FF1D],a
-    ld  a,b
-    ldh [$FF1E],a       ; trigger
-    ld  a,c
-    ldh [$FF25],a
-    ld  a,d
-    ldh [$FF1D],a
-    ld  a,e
-    ldh [$FF1E],a       ; real pitch, 12 M-cycles = 48 cycles after the trigger
-    ei
-```
-
-All five values are loaded before the first of the five writes, so the trigger-to-real-pitch
-time is fixed (48 cycles; LSDj: 68) and no interrupt can stretch it.
+`$03` mutes the wave channel (NR51), turns its DAC off (NR30 = 0), copies the 16-byte waveform
+to `$FF30-$FF3F` and turns the DAC on again (the channel stays off and muted until the trigger).
+Then it waits for the trigger's time (3.7) and writes the last five values straight from the
+stream, 20 cycles apart: NR33 (dummy pitch), NR34 (trigger), NR51, NR33 and NR34 (the real
+pitch, 60 cycles after the trigger; LSDj: 68). The real pitch must land before the first sample
+step at the dummy pitch ends (about 70 cycles); interrupts are off from the wait to the last write.
 
 ### 3.5 Bursts
 
@@ -258,6 +237,47 @@ them to the visualizer in one call. Their spacing does not change the result.
 `TMA = 0`, `TIMA = $FE` and starts the timer: the first group is due about two steps later.
 At the end-of-song token the player starts the next song itself (`TpStartSong`); the UI notices
 the change of `Song`.
+
+### 3.7 Timed writes and the cycle model
+
+A square channel's duty position (2.4) moves only with its timer: in Gambatte's duty unit, only the
+times of NRx3/NRx4 writes and triggers change it. So these writes are timed to the cycle; all
+others (envelopes, duty, panning) come at the player's pace, in LSDj's order.
+
+```asm
+.pair:                  ; $06 n d reg v1 v2
+    ...                 ; b = n, e = d, c = reg, d = v1
+    TP_POLL             ; until TIMA >= n: up to step n-1 with interrupts on,
+                        ; the last step with interrupts off (album), a read every 7 M-cycles
+    ld  a,e
+    TP_DELAY            ; 13 + d M-cycles (1 M-cycle resolution)
+    ld  a,d
+    ldh [c],a           ; NRx3
+    inc c
+    ld  a,[hl+]
+    nop × 6             ; 44 cycles, as LSDj writes a pitch change
+    ldh [c],a           ; NRx4
+    ei
+```
+
+**The model.** `timedpack.py` (`class Model`) knows what every path of `TpTick` costs, from the
+first instruction of the timer interrupt: entry (124 M-cycles to the first token), every token,
+every loop, and where each TIMA poll exits, given that a read at interrupt time r sees
+`(r + 6) // 16` steps (the 6 was measured: with it, every write of the test song lands on the
+predicted M-cycle). For each group it picks the due step so that the first timed write is reached
+16 M-cycles before its TIMA step (slack for a late interrupt in the album), then n and d for every
+timed write, and for every `WAIT` the step that puts its block nearest LSDj's time. A group that
+would end too close to the next one's interrupt is merged with it. The bare ROM's interrupt
+vector is padded to the album's, `TpVizQueue` takes constant time and runs in both builds, and
+`TP_DI`/`TP_EI` are `nop` in the bare one: the same stream is exact in both. Change a cycle in
+`timedplay.s` and the model must change with it (`make modelcheck` compares).
+
+**Pairs.** LSDj writes NRx3, NRx4 44 cycles apart when it changes a pitch, 68 apart around a
+trigger (the pair is 44: NRx3 comes 24 cycles late, before the trigger, where the duty unit cannot
+tell), 16 apart for the wave channel (`$08`). The pair anchors on NRx4 if it triggers or changes
+the high bits, else on NRx3. Pitch writes outside a pair (LSDj sometimes writes NRx3 and NRx4
+1,000 cycles apart) get `$07`: one of them, 28 cycles late, moved a duty step for the rest of the
+test song.
 
 ## 4. In the album: sharing the CPU with raster effects
 
@@ -290,43 +310,49 @@ Three things had to be right for the player to keep up:
 
 **Write by write.** `tools/gbshot/gbshot ROM OUT FRAMES - [BUTTON:frame …] --writes=FILE` logs every
 sound register write of the ROM with its cycle; `tools/gbshot/timing.py` compares it, song by song,
-with LSDj's raw logs (`make timing` runs it for each scene). For the test song, in all five scenes:
-every write identical to LSDj's, in order; drift (median offset in the last tenth minus the first
-tenth) +20 cycles over 60 s; 98 % of the writes within -1,700 … +4,700 cycles of LSDj's times
-(1st and 99th percentile, depending on the scene). The bare player without graphics
-(`tools/timedtest.s`) stays within -1,000 … +500 over the whole song (bursts are written faster
-than LSDj writes them, so the writes after one come early).
+with LSDj's raw logs (`make timing` runs it for each scene), and separately for note triggers and
+pitch writes. `make modelcheck` compares the bare ROM's writes with the packer's prediction
+(`work/NAME/songs.pred`). For the test song in the bare ROM: every write identical to LSDj's, in
+order, on the predicted M-cycle; every trigger (3,846) on LSDj's cycle, pitch writes 76 % exactly,
+98 % within 16 cycles (before 3.7: triggers -444 … +192 cycles off, 0.4 % exact).
 
-**Lateness.** `rgbasm -D TP_DEBUG` makes `TpTick` write TIMA (how late the group started) to the
-unused sound register `$FF27`, which `--writes` records. In the heaviest raster scene 90 % of the
-groups start within 8 steps, a few percent more than 2,000 cycles late, on the scanlines where the
-STAT interrupt runs on every line (and around VBlank).
+**LSDj against itself.** LSDj is not cycle-reproducible: two runs of the same song (lsdpack's
+recording and a run in gbshot) differ by -60 … +12 cycles on triggers, and after 32 s they write
+different sequences (its timer interrupt waits for whatever its main loop is doing). So a replay of
+one run can only be compared with that run. Packing the write log of the run that was also
+phase-logged (a Gambatte build that logs PU2's duty phase at every wave trigger) and replaying it:
+the phase difference is 0.0000 at all 845 wave reloads of 62 s (the player of the previous section
+3 without timed writes: median 0.44). Two LSDj runs differ from each other by whole duty steps now
+and then, as the old player did.
 
-**Phase.** A Gambatte build that logs PU2's duty phase at every wave trigger: with the timed
-player the sequence follows LSDj's, shifted by a constant (LSDj's own phase at song start depends
-on when START is pressed), instead of random jumps.
+**Lateness.** `rgbasm -D TP_DEBUG` makes `TpTick` write TIMA (how late the group started) and LY to
+the unused sound registers `$FF27`/`$FF28`, which `--writes` records.
 
 **Sound.** The loudness contour (RMS per 10 ms) of a 20 s excerpt, correlated with LSDj's,
 alignment searched in 1 ms steps (coarser alignment understates the match badly: 20 ms steps
 gave 0.76 for a version that scores 0.974):
 
-| | step-based player | with the reload fix | timed, bare | timed, album (scene 1) | timed, album (raster-heavy scene) |
-|---|---|---|---|---|---|
-| full mix | 0.584 | 0.580 | 0.982 | 0.974 | 0.977 |
-| PU2 + wave | 0.502 | 0.491 | 0.943 | 0.904 | 0.913 |
+| | step-based player | timed, bare | timed, album (scene 1) | exact, bare | exact, album (scene 1) | exact, replaying the reference's own LSDj run |
+|---|---|---|---|---|---|---|
+| full mix | 0.584 | 0.982 | 0.974 | 0.981 | 0.981 | 0.995 |
+| PU2 + wave | 0.502 | 0.943 | 0.904 | 0.939 | 0.919 | 0.998 |
 
-Sample-by-sample differences are no use for this: two correct replays already differ, because
-each channel's phase depends on cycle-exact timing.
+Against a different LSDj run, the exact player scores like the timed one: that is how far two LSDj
+runs are apart. Sample-by-sample differences are no use: each channel's phase depends on
+cycle-exact timing.
 
-**CPU.** Idle time per scene (`make prof`) with the timed player: 57 / 56 / 36 / 45 / 27 %; with
-the step-based player it was 59 / 59 / 40 / 50 / 31 %.
+**CPU.** Idle time per scene (`make prof`): 56 / 55 / 35 / 45 / 27 % (timed player without 3.7:
+57 / 56 / 36 / 45 / 27; step-based: 59 / 59 / 40 / 50 / 31).
 
 ## 6. Limits and next steps
 
-- Inside a block the player writes a register every 44 cycles (LSDj: 16-28), so a trigger late
-  in a block can be a few hundred cycles off; when a duty step boundary falls into that window,
-  a pulse channel ends up one duty step (1/8 cycle) away from LSDj. The packer knows the player's
-  cycle costs and could start such blocks earlier and wait before the trigger.
-- Under heavy raster load some groups start late (section 5).
-- The stream is larger than lsdpack's (about 2.2-2.6 KB per second instead of 1.2); empty groups
-  for long gaps account for a sixth of it.
+- In the album, a group that becomes due while the raster interrupt runs on every line (it takes
+  62 of a line's 114 M-cycles) reaches its timed writes up to ~1,600 cycles late: the ~150
+  M-cycles from the timer interrupt to the first timed write take twice as long. Lateness never
+  adds up (3.3), and every write stays; in the heaviest scene about a fifth of the triggers are
+  exact, in the logo-only scene two thirds. Ideas: less work before the first timed write, or a
+  group that starts earlier while the raster interrupt is active.
+- The timed writes keep interrupts off for up to ~70 M-cycles (the last poll step, the delay, the
+  writes); a few more raster interrupts per second come too late for their line than before.
+- The stream is larger than lsdpack's (about 2.4 KB per second instead of 1.2); empty groups for
+  long gaps account for a sixth of it.

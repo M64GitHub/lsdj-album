@@ -13,6 +13,7 @@ and notes: `abtest/` (git-ignored, may hold other people's songs).
     make gbshot && make demo  # headless: docs/screenshot.png + docs/demo.gif (scene tour)
     make prof                 # CPU time per routine in each scene (idle = MainLoop)
     make timing               # each scene: ROM's writes vs LSDj's log: all identical, no drift
+    make modelcheck           # bare ROM's writes on the M-cycles the packer's cycle model predicted
     make DEBUG=1              # CPU load on the name line: C(ommon) S(cene) M(usic) ticks, L(ate)
 
 Always look at a change before reporting it: run the ROM headless with gbshot and read
@@ -37,7 +38,12 @@ get dropped (the table buffers just repeat a frame, visible as a hitch in scroll
   < 1024 cycles apart: one timer IRQ, `WAIT n` between blocks), due times in 64-cycle steps, empty
   groups across gaps > 255 steps. Tokens: `$80+n` n writes, `$00 d` end of group (next in d steps),
   `$01` next bank, `$02` end of song, `$03` LSDj wave reload (wave stored once), `$04 n` wait until
-  TIMA >= n, `$05 reg n vals` burst to one register. `SongLocations` table (ROM0).
+  TIMA >= n, `$05 reg n vals` burst to one register, timed writes `$06 n d reg v1 v2` (pair, 44
+  cycles apart), `$08` (pair, 16 apart), `$07 n d reg val` (single), reload `$03 wl wh m51 n d ...`
+  (trigger timed). Timed = TIMA >= n (`TP_POLL`), then d + const M-cycles (`TP_DELAY`): every
+  pitch write and trigger lands on LSDj's cycle. `class Model` simulates every path of TpTick
+  (ENTRY 124 M, TIMA read phase Q = 6), picks each group's due step (first timed write 16 M
+  early), merges groups that would overlap. `SongLocations` table (ROM0).
 - `timedplay.s` (`-D TP_ALBUM` in the album; `tools/timedtest.s` is the bare test ROM without it):
   `TpTick` runs in the timer ISR (`main.s`, at $50 inline) with interrupts ON (timer masked in
   IE). Scheduler: TMA = 0, TIMA = steps since the current group was due; after a group,
@@ -87,6 +93,10 @@ get dropped (the table buffers just repeat a frame, visible as a hitch in scroll
   bank) and restores the UI's bank at the end. `TpPlaySong` resets the queue (RAM is random at
   power-on: garbage entries walked cartridge RAM as tokens, 5x the VizOnWrite calls); the song
   change inside `TpTick` uses `TpStartSong`, which must not touch the queue.
+- The packer's `class Model` (tools/timedpack.py) counts every cycle of TpTick, TpVizQueue and
+  the timer ISR up to the call: change one and change the model (`make modelcheck` must stay at
+  all writes). Bare and album builds take the same cycles (TP_DI/TP_EI are `nop` in the bare one,
+  its $50 vector is padded to TimerISR's length, TpVizQueue is constant time and runs in both).
 - TIMA is rewritten only right after it stepped (`.sync`, interrupts off, <= ~30 M-cycles): a
   step between the read and the write is lost, and every later group with it (drift). A loop that
   lets IRQs in between two TIMA reads phase-locks with the STAT IRQ (7.125 steps per line) and
@@ -131,6 +141,9 @@ get dropped (the table buffers just repeat a frame, visible as a hitch in scroll
   tick, PU2/NOI/WAV at varying points) and the tick rate (it follows the tempo: a test song on 9.4.2
   = 11704 cycles = 182.875 timer steps, 358.37 Hz). Square channels keep their duty position
   across triggers, so unisons drift in phase. That's why lsdj-album plays the raw log instead.
+- LSDj is not cycle-reproducible: two runs of the same song differ by tens of cycles per trigger
+  (and diverge in content after ~30 s). Phase/contour comparisons only mean something against the
+  LSDj run that was replayed: take the write log and the phase log from the same run.
 - Measuring audio: compare loudness contours (10 ms) with alignment found in <= 1 ms steps; 20 ms
   steps once turned 0.974 into 0.76. Sample-by-sample diffs are useless (channel phases differ).
 - Bumping the lsdpack submodule rebuilds lsdpack and re-records the songs (raw/songs.stamp depends

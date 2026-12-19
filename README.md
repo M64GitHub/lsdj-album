@@ -147,9 +147,10 @@ Flash it with your cartridge's tool.
    logs into ROM banks: writes close together form a group, LSDj's wave reload (16 bytes of
    waveform, then a trigger at a dummy pitch and the real pitch right after) is one command with
    each waveform stored once, and runs of soft-envelope writes are bursts.
-2. **Playback.** `timedplay.s` writes each group when LSDj wrote it, to one timer step (64
-   cycles). The timer is a one-shot scheduler: TIMA counts steps since the current group was due,
-   and after a group it is set to overflow exactly when the next one is due (or, if the player is
+2. **Playback.** `timedplay.s` writes each group when LSDj wrote it: note triggers and pitch
+   writes on LSDj's exact cycle (the packer models the player's cycle costs), the rest close by.
+   The timer is a one-shot scheduler: TIMA counts steps since the current group was due, and
+   after a group it is set to overflow exactly when the next one is due (or, if the player is
    late, the next group plays at once). Lateness never adds up, and LSDj's tempo comes along for
    free (its timer rate follows the song's tempo). Why the times matter: LSDj writes its four
    channels at different points of its 2.8 ms sound-engine step, a pulse channel keeps its phase

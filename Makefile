@@ -131,7 +131,7 @@ $(W)/raw/songs.stamp: $(ROM) $(ALBUM_SAV) $(W)/source.txt tools/mknames.py tools
 	cd $(W)/raw && "$(abspath $(LSDPACK_BIN))" -r $(FLAGS) songs.gb
 	touch $@
 $(W)/songs.asm: $(W)/raw/songs.stamp tools/timedpack.py
-	python3 -I tools/timedpack.py $(if $(strip $(LENGTH)),--lengths "$(strip $(LENGTH))") $@ $(W)/raw/songs-*.txt
+	python3 -I tools/timedpack.py $(if $(strip $(LENGTH)),--lengths "$(strip $(LENGTH))") $(TPFLAGS) --predict $(W)/songs.pred $@ $(W)/raw/songs-*.txt
 
 $(W)/songs.o: $(W)/songs.asm
 	rgbasm -o $@ $<
@@ -200,6 +200,12 @@ timing: $(NAME).gb $(GBSHOT)
 	    python3 -I tools/gbshot/timing.py $(W)/timing$$i.txt "scene $$((i + 1))" $(W)/raw/songs-*.txt; \
 	done
 
+# the packer's cycle model (tools/timedpack.py, class Model) against the bare
+# ROM: every write on the predicted M-cycle? (~60 s; FRAMES=n for more)
+modelcheck: $(NAME)-bare.gb $(GBSHOT)
+	@$(GBSHOT) $(NAME)-bare.gb $(W)/timing $${FRAMES:-3600} - --writes=$(W)/modelcheck.txt > /dev/null
+	@python3 -I tools/gbshot/modelcheck.py $(W)/modelcheck.txt $(W)/songs.pred
+
 # README pictures: a screenshot, and a tour of the scenes (each DEMO_SCENE
 # frames, B in between; every 2nd frame, 30 fps)
 DEMO_START := 420
@@ -215,4 +221,4 @@ demo: $(NAME).gb $(GBSHOT)
 clean:
 	rm -rf work gen *.gb *.map *.sym
 
-.PHONY: all lsdpack run songs info gbshot gbprof prof timing bare demo clean FORCE
+.PHONY: all lsdpack run songs info gbshot gbprof prof timing modelcheck bare demo clean FORCE

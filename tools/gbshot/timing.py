@@ -4,6 +4,9 @@
 # the register clears that follow); a song is then matched from its first write.
 # Per song: are all writes there, in order, with the same values? How far off
 # LSDj's times are they (relative to the median: the start is arbitrary)?
+# Then the writes that decide the channels' phases on their own: note
+# triggers (NRx4 with bit 7) and pitch writes (NRx3/NRx4, NR43), relative to
+# the triggers' median (a constant offset is fine), and how many are exact.
 # usage: timing.py writes.txt label songs-1.txt [songs-2.txt ...]
 # SPDX-License-Identifier: GPL-2.0-or-later
 import re
@@ -51,3 +54,17 @@ for k, path in enumerate(logs):
     same = "all identical" if bad is None else f"DIFFERENT from write {bad}"
     print(f"{label} song {k + 1}: {n} writes ({secs:.0f} s) {same}; cycles off LSDj: "
           f"1% {rel[n // 100]:+d}, 99% {rel[n * 99 // 100]:+d}, max {rel[-1]:+d}; drift (last - first tenth) {drift:+d}")
+    if bad is not None:
+        continue
+    trig = [timed[i] for i in range(n) if ref[i][1] in (0x14, 0x19, 0x1E, 0x23) and ref[i][2] & 0x80]
+    pitch = [timed[i] for i in range(n) if ref[i][1] in (0x13, 0x14, 0x18, 0x19, 0x1D, 0x1E, 0x22)
+             and not ref[i][2] & 0x80]
+    if trig:
+        tmed = sorted(trig)[len(trig) // 2]
+        for name, xs in (("triggers", trig), ("pitch writes", pitch)):
+            r = sorted(x - tmed for x in xs)
+            m = len(r)
+            exact = sum(1 for x in r if x == 0) * 100 / m
+            near = sum(1 for x in r if abs(x) <= 16) * 100 / m
+            print(f"    {name}: {m}, cycles off: 1% {r[m // 100]:+d}, 99% {r[m * 99 // 100]:+d}; "
+                  f"exact {exact:.1f}%, within 16 cycles {near:.1f}%")

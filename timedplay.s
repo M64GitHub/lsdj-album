@@ -8,13 +8,21 @@
 ; a group but never the ones after it. TIMA is rewritten right after it
 ; stepped: a step in between would be lost, and every later group with it.
 ;
+; Inside a group, note triggers and pitch writes (TP_PAIR, the wave reload's
+; trigger) wait for a TIMA step and then a counted number of M-cycles: the
+; packer models the player's cycle costs and puts them at LSDj's exact cycle.
+; The model counts every instruction from the timer interrupt on: keep the
+; paths' cycle counts in step with tools/timedpack.py (class Model).
+;
 ; TP_ALBUM (rgbasm -D TP_ALBUM): the album's timer ISR calls TpTick with
 ; interrupts on (timer masked in IE). The player turns them off only for a
 ; few cycles at a time and goes on to the next song at the end of one. The
 ; visualizer (viz.s) hears about the writes later: TpTick only queues where
 ; each group starts, the main loop replays them (TpVizUpdate), so the music
 ; never waits for the visualizer. Without TP_ALBUM (the bare test ROM,
-; tools/timedtest.s) TpTick runs with interrupts off and the song loops.
+; tools/timedtest.s) TpTick runs with interrupts off and the song loops. Both
+; builds take the same number of cycles everywhere (TP_DI/TP_EI are nop in
+; the bare one, TpVizQueue runs in both): one stream is exact in both.
 ;
 ; SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -24,19 +32,71 @@ DEF TP_STOP     EQU $02
 DEF TP_RELOAD   EQU $03
 DEF TP_WAIT     EQU $04
 DEF TP_BURST    EQU $05
+DEF TP_PAIR     EQU $06
+DEF TP_ONE      EQU $07
+DEF TP_PAIR16   EQU $08
+
+; interrupts off/on in the album, the same cycles in the bare build
+MACRO TP_DI
+    IF DEF(TP_ALBUM)
+        di
+    ELSE
+        nop
+    ENDC
+ENDM
+MACRO TP_EI
+    IF DEF(TP_ALBUM)
+        ei
+    ELSE
+        nop
+    ENDC
+ENDM
+
+; until TIMA >= b (b >= 1): the steps before the last with interrupts on, the
+; last one with interrupts off, so that nothing comes between seeing the step
+; and the timed write after it. Read every 7 M-cycles. TRASHES af
+MACRO TP_POLL
+    dec b
+.a\@:
+    ldh a,[$FF05]
+    cp  b
+    jr  c,.a\@
+    inc b
+    TP_DI
+.b\@:
+    ldh a,[$FF05]
+    cp  b
+    jr  c,.b\@
+ENDM
+
+; waits 13 + a M-cycles (a = 0-255). TRASHES af
+MACRO TP_DELAY
+    srl a
+    jr  c,.d1\@        ; bit 0: +1
+.d1\@:
+    srl a
+    jr  nc,.d2\@       ; bit 1: +2
+    nop
+    nop
+    nop
+.d2\@:
+    inc a
+.d3\@:
+    dec a               ; the rest: 4 per count
+    jr  nz,.d3\@
+ENDM
+
 
 SECTION "timedplay", ROM0
 
 ; Starts song a. Call with interrupts off: sets up and starts the timer.
 ; SIDE EFFECTS: trashes af
 TpPlaySong::
-    IF DEF(TP_ALBUM)
-        push af
-        xor a                   ; the visualizer queue starts empty (RAM is
-        ld  [TpVizHead],a       ; random at power-on). Not when TpTick goes on
-        ld  [TpVizTail],a       ; to the next song: TpVizUpdate may be running
-        pop af
-    ENDC
+    push af
+    xor a                       ; the visualizer queue starts empty (RAM is
+    ld  [TpVizHead],a           ; random at power-on). Not when TpTick goes on
+    ld  [TpVizTail],a           ; to the next song: TpVizUpdate may be running
+    pop af
 TpStartSong:
     push bc
     push hl
@@ -67,6 +127,8 @@ TpStartSong:
     ret
 
 ; One timer overflow: plays the group that is due, and any that are overdue.
+; Cycle counts (M-cycles) matter on every path: tools/timedpack.py models
+; them (class Model) to put the timed writes at LSDj's cycle.
 ; SIDE EFFECTS: trashes af, changes the ROM bank
 TpTick::
     push bc
@@ -74,8 +136,10 @@ TpTick::
     push hl
 .group:
     IF DEF(TP_DEBUG)
-        ldh a,[$FF05]           ; debug: lateness (steps) to the unused NR register $FF27
-        ldh [$FF27],a
+        ldh a,[$FF05]           ; debug: lateness (steps) to the unused NR register $FF27,
+        ldh [$FF27],a           ; the line to $FF28
+        ldh a,[$FF44]
+        ldh [$FF28],a
     ENDC
     ld  a,[TpBank+1]
     ld  [$3000],a
@@ -85,16 +149,14 @@ TpTick::
     ld  l,a
     ld  a,[TpPtr+1]
     ld  h,a
-    IF DEF(TP_ALBUM)
-        ld  a,[hl]
-        and a
-        call nz,TpVizQueue      ; (an empty group has nothing for the visualizer)
-    ENDC
+    ld  a,[hl]
+    and a
+    call nz,TpVizQueue  ; (an empty group has nothing for the visualizer)
 .tok:
     ld  a,[hl+]
     bit 7,a
     jr  z,.cmd
-    and $7F             ; n register writes
+    and $7F             ; n register writes, 11 M-cycles apart
     ld  b,a
 .write:
     ld  a,[hl+]
@@ -105,28 +167,37 @@ TpTick::
     jr  nz,.write
     jr  .tok
 
-.cmd:
+.cmd:                   ; (the most frequent first)
     or  a
     jr  z,.end
-    dec a
-    jr  z,.next_bank
-    dec a
-    jp  z,.stop
-    dec a
-    jp  z,.reload
-    dec a
+    cp  TP_PAIR
+    jr  z,.pair
+    cp  TP_WAIT
     jr  z,.wait_for
-                        ; TP_BURST reg n values: n writes to one register
+    cp  TP_BURST
+    jr  z,.burst
+    cp  TP_RELOAD
+    jp  z,.reload
+    cp  TP_PAIR16
+    jp  z,.pair16
+    cp  TP_ONE
+    jp  z,.one
+    dec a
+    jp  z,.next_bank
+    jp  .stop
+
+.burst:                 ; TP_BURST reg n values: n writes to one register
     ld  a,[hl+]
     ld  c,a
     ld  a,[hl+]
     ld  b,a
-.burst:
+.burst_w:
     ld  a,[hl+]
     ldh [c],a
     dec b
-    jr  nz,.burst
+    jr  nz,.burst_w
     jr  .tok
+
 .wait_for:              ; TP_WAIT n: until TIMA (steps since this group was due) >= n
     ld  a,[hl+]
     ld  b,a
@@ -140,6 +211,94 @@ TpTick::
     jr  nc,.wait        ; (TIMA ran over 255: we are very late, go on)
     jr  .tok
 
+.end:                   ; the next group is due b steps after this one
+    ld  a,[hl+]
+    ld  b,a
+    ld  a,l
+    ld  [TpPtr],a
+    ld  a,h
+    ld  [TpPtr+1],a
+    TP_DI               ; (<= ~30 M-cycles: the wait is one step at most)
+    ldh a,[$FF05]       ; TIMA: steps since this group was due
+    ld  c,a
+.sync:                  ; rewrite it right after it stepped (a step in between would be lost)
+    ldh a,[$FF05]
+    cp  c
+    jr  z,.sync
+    sub b               ; - steps to the next: < 0 = still to come
+    ldh [$FF05],a       ; TIMA now counts from the next group's due time
+    TP_EI
+    jp  nc,.group       ; due already: play it now
+    pop hl
+    pop de
+    pop bc
+    ret
+
+.pair:                  ; TP_PAIR n d reg v1 v2: once TIMA >= n and d + 16 M-cycles
+    ld  a,[hl+]         ; later reg = v1, 11 M-cycles after that reg+1 = v2
+    ld  b,a             ; (a note's pitch and trigger: NRx3, NRx4)
+    ld  a,[hl+]
+    ld  e,a
+    ld  a,[hl+]
+    ld  c,a
+    ld  a,[hl+]
+    ld  d,a
+    TP_POLL
+    ld  a,e
+    TP_DELAY
+    ld  a,d
+    ldh [c],a
+    inc c
+    ld  a,[hl+]
+    nop                 ; 44 cycles from write to write, as in a run (and as
+    nop                 ; LSDj writes NRx3, NRx4 when it changes a pitch)
+    nop
+    nop
+    nop
+    nop
+    ldh [c],a
+    TP_EI
+    jp  .tok
+
+.pair16:                ; TP_PAIR16 n d reg v1 v2: once TIMA >= n and d + 19
+    ld  a,[hl+]         ; M-cycles later reg = v1, 4 M-cycles after that reg+1 = v2
+    ld  b,a             ; (LSDj writes NR33, NR34 so when it changes the wave's pitch)
+    ld  a,[hl+]
+    ld  e,a
+    ld  a,[hl+]
+    ld  c,a
+    ld  a,[hl+]
+    ld  d,a
+    TP_POLL
+    ld  a,e
+    TP_DELAY
+    ld  a,[hl+]
+    ld  b,a
+    ld  a,d
+    ldh [c],a
+    inc c
+    ld  a,b
+    ldh [c],a
+    TP_EI
+    jp  .tok
+
+.one:                   ; TP_ONE n d reg val: once TIMA >= n and d + 16 M-cycles
+    ld  a,[hl+]         ; later reg = val (a pitch write or trigger on its own)
+    ld  b,a
+    ld  a,[hl+]
+    ld  e,a
+    ld  a,[hl+]
+    ld  c,a
+    ld  a,[hl+]
+    ld  d,a
+    TP_POLL
+    ld  a,e
+    TP_DELAY
+    ld  a,d
+    ldh [c],a
+    TP_EI
+    jp  .tok
+
 .next_bank:
     ld  hl,TpBank
     inc [hl]
@@ -152,34 +311,7 @@ TpTick::
     ld  a,[TpBank]
     ld  [$2000],a
     ld  hl,$4000
-    jr  .tok
-
-.end:                   ; the next group is due b steps after this one
-    ld  a,[hl+]
-    ld  b,a
-    ld  a,l
-    ld  [TpPtr],a
-    ld  a,h
-    ld  [TpPtr+1],a
-    IF DEF(TP_ALBUM)
-        di              ; (<= ~30 M-cycles: the wait is one step at most)
-    ENDC
-    ldh a,[$FF05]       ; TIMA: steps since this group was due
-    ld  c,a
-.sync:                  ; rewrite it right after it stepped (a step in between would be lost)
-    ldh a,[$FF05]
-    cp  c
-    jr  z,.sync
-    sub b               ; - steps to the next: < 0 = still to come
-    ldh [$FF05],a       ; TIMA now counts from the next group's due time
-    IF DEF(TP_ALBUM)
-        ei
-    ENDC
-    jp  nc,.group       ; due already: play it now
-    pop hl
-    pop de
-    pop bc
-    ret
+    jp  .tok
 
 .stop:                  ; end of the song
     ld  a,[Song]
@@ -196,7 +328,7 @@ TpTick::
     pop bc
     ret
 
-.reload:                ; LSDj 9.x wave reload, written with LSDj's spacing
+.reload:                ; LSDj 9.x wave reload: TP_RELOAD wl wh m51 n d d33 d34 v51 r33 r34
     ld  a,[hl+]
     ld  e,a
     ld  a,[hl+]
@@ -213,39 +345,31 @@ TpTick::
         ldh [c],a
         inc c
     ENDR
+    ld  a,$80
+    ldh [$FF1A],a       ; NR30 on (the channel starts at the trigger, muted until then)
     ld  a,[TpBank+1]
     ld  [$3000],a
     ld  a,[TpBank]
     ld  [$2000],a
     pop hl
     ld  a,[hl+]
-    ld  [TpTmp],a       ; NR33: dummy pitch
+    ld  b,a             ; the trigger's time: TIMA >= n, then d + 23 M-cycles
     ld  a,[hl+]
-    ld  b,a             ; NR34: dummy pitch + trigger
-    ld  a,[hl+]
-    ld  c,a             ; NR51
-    ld  a,[hl+]
-    ld  d,a             ; NR33: real pitch
-    ld  a,[hl+]
-    ld  e,a             ; NR34: real pitch
-    ld  a,$80
-    ldh [$FF1A],a
-    IF DEF(TP_ALBUM)
-        di              ; trigger to real pitch: 48 cycles, as LSDj (68)
-    ENDC
-    ld  a,[TpTmp]
-    ldh [$FF1D],a
-    ld  a,b
-    ldh [$FF1E],a
-    ld  a,c
-    ldh [$FF25],a
-    ld  a,d
-    ldh [$FF1D],a
+    ld  e,a
+    TP_POLL
     ld  a,e
-    ldh [$FF1E],a
-    IF DEF(TP_ALBUM)
-        ei
-    ENDC
+    TP_DELAY
+    ld  a,[hl+]
+    ldh [$FF1D],a       ; NR33: a dummy, very high pitch
+    ld  a,[hl+]
+    ldh [$FF1E],a       ; NR34: trigger
+    ld  a,[hl+]
+    ldh [$FF25],a       ; NR51
+    ld  a,[hl+]
+    ldh [$FF1D],a
+    ld  a,[hl+]
+    ldh [$FF1E],a       ; the real pitch, 60 cycles after the trigger (LSDj: 68)
+    TP_EI
     jp  .tok
 
 ; a = ROM bank of wave de (TP_WAVE_BANK + de / 1024)
@@ -275,33 +399,40 @@ TpWaveAddr:
     ld  h,a
     ret
 
-    IF DEF(TP_ALBUM)
-; viz: remember where the group starts (TpBank/TpPtr) for TpVizUpdate. A full
-; queue drops it (the visualizer misses a few writes). Preserves hl.
+; viz: remember where the group starts (TpBank/TpPtr) for TpVizUpdate (album;
+; the bare build runs it too, nobody reads the queue there). A full queue
+; drops it (the visualizer misses a few writes). Constant time, 51 M-cycles
+; with the ret: the cycle model counts it. Preserves hl.
 TpVizQueue:
-        ld  a,[TpVizHead]
-        ld  e,a
-        add 4
-        ld  c,a                 ; c = head after this entry
-        ld  a,[TpVizTail]
-        cp  c
-        ret z                   ; full
-        ld  d,HIGH(TpVizQ)
-        ld  a,[TpBank]
-        ld  [de],a
-        inc e
-        ld  a,[TpBank+1]
-        ld  [de],a
-        inc e
-        ld  a,[TpPtr]
-        ld  [de],a
-        inc e
-        ld  a,[TpPtr+1]
-        ld  [de],a
-        ld  a,c
-        ld  [TpVizHead],a       ; only now the entry counts
-        ret
+    ld  a,[TpVizHead]
+    ld  e,a
+    ld  d,HIGH(TpVizQ)
+    ld  a,[TpBank]
+    ld  [de],a
+    inc e
+    ld  a,[TpBank+1]
+    ld  [de],a
+    inc e
+    ld  a,[TpPtr]
+    ld  [de],a
+    inc e
+    ld  a,[TpPtr+1]
+    ld  [de],a
+    inc e                   ; e = head after this entry
+    ld  a,[TpVizTail]
+    cp  e
+    jr  z,.full
+    ld  a,e
+    ld  [TpVizHead],a       ; only now the entry counts
+    ret
+.full:                      ; the entry stays in the free slot, uncounted
+    nop                     ; (as long as the other way)
+    nop
+    nop
+    nop
+    ret
 
+    IF DEF(TP_ALBUM)
 ; Main loop, once per frame: replay the groups played since the last call
 ; into the visualizer (VizOnWrite per register, in order). Banks: sets hUiBank
 ; before switching, so a music tick in between puts back the right one; the
@@ -355,15 +486,42 @@ TpVizGroup:
 .cmd:
         or  a
         ret z                   ; end of group
-        dec a
-        jr  z,.next_bank
-        dec a
-        ret z                   ; end of song
-        dec a
+        cp  TP_PAIR
+        jr  z,.pair
+        cp  TP_PAIR16
+        jr  z,.pair
+        cp  TP_WAIT
+        jr  z,.wait
+        cp  TP_BURST
+        jr  z,.burst
+        cp  TP_ONE
+        jr  z,.one
+        cp  TP_RELOAD
         jr  z,.reload
-        dec a
-        jr  nz,.burst
+        cp  TP_BANK
+        jp  z,.next_bank
+        ret                     ; end of song
+.wait:
         inc hl                  ; TP_WAIT n: nothing for the visualizer
+        jp  .tok
+.one:                           ; TP_ONE n d reg val
+        inc hl
+        inc hl
+        ld  a,[hl+]
+        ld  c,a
+        ld  a,[hl+]
+        call VizOnWrite
+        jp  .tok
+.pair:                          ; TP_PAIR(16) n d reg v1 v2
+        inc hl
+        inc hl
+        ld  a,[hl+]
+        ld  c,a
+        ld  a,[hl+]
+        call VizOnWrite         ; (preserves bc, de, hl)
+        inc c
+        ld  a,[hl+]
+        call VizOnWrite
         jp  .tok
 .burst:                         ; TP_BURST reg n values: the visualizer's burst
         ld  a,[hl+]
@@ -410,6 +568,8 @@ TpVizGroup:
         ld  a,$80
         ld  c,$1A
         call VizOnWrite
+        inc hl                  ; (n d: the trigger's time)
+        inc hl
         ld  a,[hl+]
         ld  c,$1D
         call VizOnWrite
@@ -458,19 +618,17 @@ TpBank:
     ds  2
 TpPtr:
     ds  2
-TpTmp:
+TpVizHead:              ; queue: TpTick adds at head, TpVizUpdate takes at tail
+    ds  1
+TpVizTail:
     ds  1
     IF DEF(TP_ALBUM)
 TpVizBank:              ; TpVizUpdate's position
         ds  1
 TpVizPtr:
         ds  2
-TpVizHead:              ; queue: TpTick adds at head, TpVizUpdate takes at tail
-        ds  1
-TpVizTail:
-        ds  1
+    ENDC
 
 SECTION "timedplay_vizq", WRAM0, ALIGN[8]
 TpVizQ:                 ; 64 x (bank, bank hi, address)
-        ds  256
-    ENDC
+    ds  256

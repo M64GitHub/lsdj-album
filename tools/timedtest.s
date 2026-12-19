@@ -4,6 +4,9 @@
 
 SECTION "timer_vector", ROM0[$50]
     push af
+    REPT 16             ; as long as the album's TimerISR up to its call: the
+        nop             ; packer's cycle model (and the stream) fit both
+    ENDR
     call TpTick
     pop af
     reti
