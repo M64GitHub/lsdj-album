@@ -217,33 +217,22 @@ consts["SEG_PEAK"] = consts["SEG_OFF"] + 1
 consts["SEG_ON"] = consts["SEG_OFF"] + 2
 scenes["classic"] = s
 
-# SCOPE: the upper half of a big waveform as a polyline, 1 px resolution. Tile (a, b):
-# the line enters at height a (left edge) and leaves at b (right edge), heights in
-# pixels above the tile's bottom, -1..8 (clamped). Below the line: dark vertical
-# lines on every other column, like samples.
+# SCOPE: four channel squares in a 2x2 layout. A square sits in a 16x16 cell
+# (2x2 tiles: top left, top right, bottom left, bottom right) and grows as it
+# lights up: level 0 = 6 px outline, 1-5 = 6, 8, 10, 12, 14 px filled, darker
+# to brightest.
 s = Tiles(SCENE_IDS)
-def seg_tile(a, b):
-    t = blank()
-    for x in range(8):
-        h0 = a + (b - a) * x / 8; h1 = a + (b - a) * (x + 1) / 8
-        lo, hi = min(h0, h1), max(h0, h1)
-        mid = (h0 + h1) / 2
-        line = set(range(math.floor(lo), max(math.floor(lo) + 1, math.ceil(hi))))
-        line.add(math.floor(mid))
-        for k in range(8):                 # k = height above the tile bottom
-            y = 7 - k
-            if k in line: t[y][x] = 3
-            elif k < mid and x % 2 == 0: t[y][x] = 1   # fill: sample lines
-    return t
-consts["SCOPE_SEG"] = s.block([seg_tile(a, b) for a in range(-1, 9) for b in range(-1, 9)])
-def square(level):
-    t = blank()
-    for y in range(7):
-        for x in range(7):
-            edge = x in (0, 6) or y in (0, 6)
-            t[y][x] = level if level else (1 if edge else 0)
-    return t
-consts["SCOPE_SQ"] = s.block([square(i) for i in range(4)])
+def grow_square(level):
+    size = (6, 6, 8, 10, 12, 14)[level]
+    col = (1, 1, 2, 2, 3, 3)[level]
+    lo, hi = (16 - size) // 2, (16 + size) // 2
+    img = [[0] * 16 for _ in range(16)]
+    for y in range(lo, hi):
+        for x in range(lo, hi):
+            if level or x in (lo, hi - 1) or y in (lo, hi - 1):
+                img[y][x] = col
+    return [[row[tx * 8:tx * 8 + 8] for row in img[ty * 8:ty * 8 + 8]] for ty in (0, 1) for tx in (0, 1)]
+consts["SCOPE_SQ"] = s.block([t for level in range(6) for t in grow_square(level)])
 scenes["scope"] = s
 
 # SPECTRUM: bar tiles, fill f = 0..8 px from the bottom, peak line at row p (-1 = none)

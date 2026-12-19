@@ -643,160 +643,144 @@ AmpTab:                         ; combined level 0..60 -> round(sqrt(1.2 * level
     db  6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
 
 ; ===========================================================================
-; 2 SCOPE: big mirrored waveform, smooth scroll, four channel squares
+; 2 SCOPE: the logo on a figure of eight over the starfield, four channel
+; squares in a 2x2 layout that grow as they light up
 ;
-; Map rows 9-12 hold the upper half (lines 72-103) as a polyline: one sample
-; per tile edge, tile (a, b) = line from height a to b (SCOPE_SEG tiles). The
-; raster shows lines 104-135 as a mirror of 103-72 (SCY per line) and scrolls
-; both halves with SCX. Row 17: labels and squares, centred with SCX = -4.
+; The logo swings sideways over the free room left and right of it (up to
+; 40 px) and up and down over the 8 lines below it, twice as fast: a figure of
+; eight. Beats make it shiver (a short tech-tech). Squares: map rows 10-11
+; (PU1, PU2) and 14-15 (WAV, NOI), 2x2 tiles each; labels under them in rows
+; 12 and 16, centred with SCX = -4 on those lines.
 
-DEF SCOPE_SQ_ROW EQU 17
+DEF SQ_ROW1 EQU 10
+DEF SQ_ROW2 EQU 14
+IF LOGO_ROOM > 44                       ; sideways amplitude: the room, 4 px off the edge
+    DEF SCOPE_R EQU 40
+ELIF LOGO_ROOM > 4
+    DEF SCOPE_R EQU LOGO_ROOM - 4
+ELSE
+    DEF SCOPE_R EQU 0
+ENDC
+IF SCOPE_R > 30                         ; as a sum of SinTab pages (0-15 px each)
+    DEF SWAY_A1 EQU 15
+    DEF SWAY_A2 EQU 15
+    DEF SWAY_A3 EQU SCOPE_R - 30
+ELIF SCOPE_R > 15
+    DEF SWAY_A1 EQU 15
+    DEF SWAY_A2 EQU SCOPE_R - 15
+    DEF SWAY_A3 EQU 0
+ELSE
+    DEF SWAY_A1 EQU SCOPE_R
+    DEF SWAY_A2 EQU 0
+    DEF SWAY_A3 EQU 0
+ENDC
 
 ScopeInit::
     ld  de,GfxScope
     call LoadTiles
-    ld  hl,SCRN_ROW 9
-    ld  bc,4 * 32
-    ld  e,SCOPE_SEG
-    call VramFill
-    ld  de,ScopeLabels
-    ld  hl,SCRN_ROW SCOPE_SQ_ROW
-    ld  b,ScopeLabelsEnd - ScopeLabels
+    ld  de,ScopeLabels1
+    ld  hl,SCRN_ROW (SQ_ROW1 + 2) + 3
+    ld  b,ScopeLabels2 - ScopeLabels1
     call VramText
-    ld  de,ScopeMirror
-    ld  hl,T_SCY * 256 + 104
-    ld  bc,32
-    call StaticLines
-    ld  hl,T_SCX * 256 + 136
+    ld  de,ScopeLabels2
+    ld  hl,SCRN_ROW (SQ_ROW2 + 2) + 3
+    ld  b,ScopeLabelsEnd - ScopeLabels2
+    call VramText
+    ld  hl,T_SCX * 256 + (SQ_ROW1 + 2) * 8
     ld  b,8
     ld  a,-4 & 255
     call StaticFill
-    ld  a,64                    ; display list: 64, 72, 104-136
-    ld  b,72
+    ld  hl,T_SCX * 256 + (SQ_ROW2 + 2) * 8
+    ld  b,8
+    ld  a,-4 & 255
+    call StaticFill
+    ld  a,64                    ; display list: 64, labels 96-103, 104, labels 128-135, 136
+    ld  b,(SQ_ROW1 + 2) * 8
     call RasterPause
-    ld  a,72
-    ld  b,104
+    ld  a,(SQ_ROW1 + 2) * 8
+    ld  b,(SQ_ROW1 + 3) * 8
     call RasterPause
-    ld  a,136
+    ld  a,(SQ_ROW1 + 3) * 8
+    ld  b,(SQ_ROW2 + 2) * 8
+    call RasterPause
+    ld  a,(SQ_ROW2 + 2) * 8
+    ld  b,(SQ_ROW2 + 3) * 8
+    call RasterPause
+    ld  a,(SQ_ROW2 + 3) * 8
     call RasterStop
+    ld  a,SCOPE_SQ              ; the squares at level 0 (drawn in VBlank)
+    ld  hl,SqBuf
+    REPT 4
+        ld  [hl+],a
+    ENDR
+    ld  a,1
+    ld  [SqDirty],a
     ld  a,28
-    ld  bc,136
+    ld  bc,144
     jp  StarsInit
 
 ScopeUpdate::
-    call LogoSway
-    call LogoBounce
+    call ScopeSway
     call LogoRaster
     BACK T_BGP, 0
     ld  a,PAL_NORMAL
-    FILL 72
-    ld  de,ScopeBgp
-    REPT 64
-        ld  a,[de]
-        inc de
-        ld  [hl+],a
-    ENDR
-    ld  a,PAL_NORMAL
-    FILL 8
-    ld  a,[ScopeScroll]         ; 2 px per frame
-    add 2
-    ld  [ScopeScroll],a
-    ld  c,a
-    BACK T_SCX, 72
-    ld  a,c
-    FILL 64
-    ld  a,c
-    and 7
-    call z,ScopeColumn
+    FILL 144
     call ScopeSquares
     jp  StarsUpdate
 
-; next 8 px of waveform: a new sample, tiles for the column entering on the right
-ScopeColumn:
-    ld  hl,Pulse                ; level: (energy + sum of pulses) / 2, 0..60
-    ld  a,[hl+]
-    add [hl]
-    inc hl
-    add [hl]
-    inc hl
-    add [hl]
-    ld  hl,Energy
-    add [hl]
-    rra
-    ld  hl,ScopeAmp
-    add l
-    ld  l,a
-    adc h
-    sub l
-    ld  h,a
-    ld  a,[hl]
-    ld  c,a
-    srl a
-    srl a
-    ld  b,a                     ; texture: take off 0..amp/4 at random
-    call Random
-    and 7
-    cp  b
-    jr  c,.tex
-    ld  a,b
-.tex
-    ld  b,a
-    ld  a,c
-    sub b
-    ld  e,a                     ; e = new height (right edge)
-    ld  a,[ScopeLast]
-    ld  d,a                     ; d = previous height (left edge)
+; the logo on a figure of eight: sideways over the free room, up and down over
+; the 8 lines below it twice as fast; a tech-tech shiver after a beat
+ScopeSway:
+    ld  hl,SwayPhase
+    inc [hl]
+    ld  e,[hl]
+    ld  d,HIGH(SinTab) + SWAY_A1
+    ld  a,[de]
+    IF SWAY_A2
+        ld  b,a
+        ld  d,HIGH(SinTab) + SWAY_A2
+        ld  a,[de]
+        add b
+    ENDC
+    IF SWAY_A3
+        ld  b,a
+        ld  d,HIGH(SinTab) + SWAY_A3
+        ld  a,[de]
+        add b
+    ENDC
+    ld  [LogoX],a
     ld  a,e
-    ld  [ScopeLast],a
-    ld  hl,ScopeCol + 3         ; bottom row (12) first
-    ld  c,4
-.row
-    ld  a,d
-    call ClampSeg
-    ld  b,a
     add a
-    add a
-    add b
-    add a                       ; * 10
-    ld  b,a
-    ld  a,e
-    call ClampSeg
-    add b
-    add SCOPE_SEG
-    ld  [hl-],a
-    ld  a,d
-    sub 8
-    ld  d,a
-    ld  a,e
-    sub 8
+    add 64                      ; (a quarter turn ahead: the crossing in the middle)
     ld  e,a
-    dec c
-    jr  nz,.row
-    ld  a,[ScopeScroll]         ; column entering on the right: scroll / 8 + 20
-    rrca
-    rrca
-    rrca
-    add 20
-    and 31
-    ld  [ScopeColX],a
-    ld  a,1
-    ld  [ScopeColDirty],a
+    ld  d,HIGH(SinTab) + 4
+    ld  a,[de]
+    sub 4
+    ld  [LogoY],a               ; -8..0: the logo may only move down
+    ld  a,[Beat]
+    and a
+    jr  z,.decay
+    ld  a,15
+    ld  [WobT],a
+.decay
+    ld  a,[WobT]
+    and a
+    jr  z,.wob
+    dec a
+    ld  [WobT],a
+.wob
+    srl a
+    srl a
+    ld  [LogoWob],a             ; 3..0 px, fading
+    ld  hl,LogoWobPhase
+    ld  a,[hl]
+    add 11
+    ld  [hl],a
+    ld  a,6
+    ld  [LogoWobStep],a
     ret
 
-; a = height in this tile row (signed) -> clamp(-1..8) + 1
-ClampSeg:
-    bit 7,a
-    jr  nz,.below
-    cp  9
-    jr  c,.ok
-    ld  a,8
-.ok
-    inc a
-    ret
-.below
-    xor a
-    ret
-
+; SqBuf: each channel's first square tile, from its level (Disp)
 ScopeSquares:
     ld  hl,Disp
     ld  de,SqBuf
@@ -839,51 +823,7 @@ FlashPal:
     ld  a,PAL_FLASH_2
     ret
 
-; logo lift on beats: LogoY from a short bounce curve
-LogoBounce:
-    ld  a,[Beat]
-    and a
-    jr  z,.no_beat
-    ld  a,8
-    ld  [BounceT],a
-.no_beat
-    ld  a,[BounceT]
-    and a
-    jr  z,.set
-    dec a
-    ld  [BounceT],a
-.set
-    ld  hl,BounceCurve
-    add l
-    ld  l,a
-    adc h
-    sub l
-    ld  h,a
-    ld  a,[hl]
-    ld  [LogoY],a
-    ret
-
 ScopeVBlank::
-    ld  a,[ScopeColDirty]
-    and a
-    jr  z,.squares
-    xor a
-    ld  [ScopeColDirty],a
-    ASSERT LOW(SCRN_ROW 9) == $20 && HIGH(SCRN_ROW 9) == HIGH(SCRN_ROW 12 + 31)
-    ld  a,[ScopeColX]
-    add LOW(SCRN_ROW 9)
-    ld  l,a
-    ld  h,HIGH(SCRN_ROW 9)
-    ld  de,ScopeCol
-    REPT 4
-        ld  a,[de]
-        inc de
-        ld  [hl],a
-        ld  a,l
-        add 32
-        ld  l,a
-    ENDR
-.squares
     ld  a,[SqDirty]
     and a
     ret z
@@ -891,38 +831,29 @@ ScopeVBlank::
     ld  [SqDirty],a
     ld  hl,SqBuf
     FOR CH, 4
+        DEF SQ_AT = SCRN_ROW (SQ_ROW1 + (CH / 2) * (SQ_ROW2 - SQ_ROW1)) + 4 + (CH % 2) * 10
         ld  a,[hl+]
-        ld  [SCRN_ROW SCOPE_SQ_ROW + 3 + 5 * CH],a
+        ld  [SQ_AT],a
+        inc a
+        ld  [SQ_AT + 1],a
+        inc a
+        ld  [SQ_AT + 32],a
+        inc a
+        ld  [SQ_AT + 33],a
+        PURGE SQ_AT
     ENDR
     ret
 
-ScopeLabels:
-    db  "PU1", SCOPE_SQ, " PU2", SCOPE_SQ, " WAV", SCOPE_SQ, " NOI", SCOPE_SQ
+ScopeLabels1:                   ; under the squares (cols 3-5 and 13-15, SCX -4)
+    db  "PU1       PU2"
+ScopeLabels2:
+    db  "WAV       NOI"
 ScopeLabelsEnd:
 
-ScopeMirror:                    ; lines 104-135 show map lines 103-72
-    FOR Y, 104, 136
-        db  (207 - 2 * Y) & 255
-    ENDR
-
-ScopeBgp:                       ; lines 72-135
-    FOR Y, 72, 136
-        db  PAL_NORMAL
-    ENDR
-
-ScopeAmp:                       ; level 0..60 -> 30 * (level / 60) ^ 1.3 px
-    db  0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 5, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10
-    db  10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 17, 17, 18, 18, 19, 19, 20, 21
-    db  21, 22, 22, 23, 24, 24, 25, 26, 26, 27, 27, 28, 29, 29, 30
-
-SqLevel:                        ; level 0..15 -> square tile
+SqLevel:                        ; level 0..15 -> the square's first tile (6 sizes)
     FOR V, 16
-        db  SCOPE_SQ + (V + 4) / 5
+        db  SCOPE_SQ + (V + 2) / 3 * 4
     ENDR
-
-BounceCurve:                    ; index = frames left of the bounce; LogoY,
-    ; never positive: lifting the logo would show the song name's top rows
-    db  0, 0, 0, -1 & 255, -2 & 255, -3 & 255, -4 & 255, -4 & 255, -3 & 255
 
 ; ===========================================================================
 ; 3 SPECTRUM: bars from the notes the channels play
@@ -1890,7 +1821,6 @@ LogoWobPhase: ds 1
 LogoWobStep:  ds 1
 LogoZoom:     ds 1
 SwayPhase:    ds 1
-BounceT:      ds 1
 FlashT:       ds 1
 StarCount:    ds 1
 StarAcc:      ds 1
@@ -1907,13 +1837,9 @@ WaveBuf:      ds WAVE_W * 4
 MeterBuf:     ds SEGS * 4
 NEXTU
 ; SCOPE
-ScopeScroll:  ds 1
-ScopeLast:    ds 1
-ScopeColX:    ds 1
-ScopeColDirty: ds 1
-ScopeCol:     ds 4
 SqBuf:        ds 4
 SqDirty:      ds 1
+WobT:         ds 1
 NEXTU
 ; SPECTRUM
 SpecH:        ds BARS

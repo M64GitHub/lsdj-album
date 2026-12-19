@@ -3,22 +3,26 @@
 Turn your [LSDj](https://www.littlesounddj.com) songs into a stand-alone **Game Boy album ROM**:
 your logo, your song names, five demoscene-style visualizers, and your songs playing exactly as
 LSDj plays them, on a real Game Boy, a flash cart or an emulator. Its own **timed player** writes
-every sound register when LSDj wrote it, to 64 CPU cycles.
+every sound register when LSDj wrote it: note triggers and pitch changes on LSDj's exact CPU cycle.
 
 ![lsdj-album running on a DMG (emulated)](docs/demo.gif)
 
 - **The real LSDj sound, to the cycle.** Songs are recorded from LSDj itself with
   [lsdpack](https://github.com/M64GitHub/lsdpack), and a player written for lsdj-album replays
-  every sound register write at the time LSDj made it, to 64 CPU cycles (15 µs). Step-based
+  every sound register write at the time LSDj made it. The packer knows what every instruction of
+  the player costs, so note triggers and pitch writes land on LSDj's exact cycle; replaying a
+  recorded LSDj run, a pulse channel's phase matches that run at every measured point. Step-based
   replays write a whole LSDj sound-engine step at once and lose where in the step each channel
   was written; you hear that when two channels play the same note. Checked write by write against
   LSDj itself: [docs/timed-player.md](docs/timed-player.md) has the problem, the solution down to
   the assembly, and the measurements.
 - **Works with current LSDj.** Tested with LSDj 9.3.9 and 9.4.2. This needed fixes in lsdpack, see below.
-- **Your logo.** Any small PNG is scaled up and converted to Game Boy tiles.
-- **Five scenes that follow the music**, switched live with B: LED meters and waveform, a big
-  mirrored oscilloscope, a pitch spectrum with a water reflection, a synthwave sunset, and a
-  cracktro with copper bars, tech-tech and a scroller. Starfield behind everything. All of it is
+- **Your logo.** Any small PNG is scaled up and converted to Game Boy tiles; `LOGOGRAD` lays
+  raster bands of darker shades over it.
+- **Five scenes that follow the music**, switched live with B: LED meters and waveform, the logo
+  flying a figure of eight over the stars above four growing channel squares, a pitch spectrum
+  with a water reflection, a synthwave sunset, and a cracktro with copper bars, tech-tech and a
+  scroller. Starfield behind everything. All of it is
   computed from what the player actually sends to the sound chip.
 - **Album controls.** A / RIGHT = next song, LEFT = previous song, B / DOWN = next scene,
   UP = previous scene, SELECT = scenes change by themselves. Songs move on when they end.
@@ -47,7 +51,7 @@ Your `.gb` and `.sav` are never modified: recording happens on copies in `work/`
 | # | Name | What it shows |
 |---|------|---------------|
 | 1 | `classic` | logo, LED meters per channel, a scrolling waveform; the logo sways and does a tech-tech wobble now and then (and when a song starts) |
-| 2 | `scope` | a big waveform, mirrored and smoothly scrolling, four squares that light up with PU1, PU2, WAV and NOI; the logo dips on beats |
+| 2 | `scope` | the logo flies a figure of eight over the starfield (as far as the room beside it allows) and shivers on beats; four squares for PU1, PU2, WAV and NOI in a 2x2 layout grow and light up with their channels |
 | 3 | `spectrum` | 20 bars from the notes the channels play (pitch → band), falling peaks, a rippling reflection; the logo flashes on beats |
 | 4 | `sunset` | a striped sun over a perspective grid; the grid runs faster when the music is louder, sun and horizon flash on beats |
 | 5 | `cracktro` | copper bars behind a tech-tech logo, one bar per channel, and a big scroller with a reflection |
@@ -133,12 +137,15 @@ that fits 160×56 pixels (the 48×18 example logo becomes 144×54); a bigger one
 fit (a 632×140 wordmark becomes 160×35). Then it is reduced to the Game Boy's four shades by
 brightness; transparent pixels become black, the background colour. The logo can use 127
 different 8×8 tiles; the build says how many it needs. Pixel art at its final size (or an exact
-multiple) looks best: scaling down blurs edges into the in-between shades.
+multiple) looks best: scaling down blurs edges into the in-between shades. A colourful logo
+(a gradient, say) often looks better as a one-colour silhouette with `LOGOGRAD` bands on top:
+`LOGOGRAD="19:1 37:2"` makes it one shade darker from logo line 19 on and two from line 37 on.
 
 ## On a real Game Boy
 
 The ROM is an MBC5 cartridge image (no save RAM); its size depends on the songs, about
-2.5 KB per second of music, plus about 32 KB for the scenes. It is a DMG ROM; Game Boy Color and Advance run it in DMG mode. Songs are recorded on an emulated DMG, so they sound like on a DMG.
+2.5-3.5 KB per second of music (busy songs with lots of vibrato take more), plus about 32 KB for
+the scenes. It grows past 1 MB by itself (up to 4 MB); emulators and flash carts take that. It is a DMG ROM; Game Boy Color and Advance run it in DMG mode. Songs are recorded on an emulated DMG, so they sound like on a DMG.
 Flash it with your cartridge's tool.
 
 ## How it works
@@ -176,8 +183,8 @@ Flash it with your cartridge's tool.
      volume by one); the same rules are applied to the meter;
    - hardware envelopes are stepped once per frame;
    - WAV shows how loud the wave channel's current waveform or drum-kit sample is.
-   The waveforms are the combined level of all four channels with a little randomness so they
-   look like audio; the spectrum maps each channel's period (and the noise clock) to a band.
+   The classic waveform is the combined level of all four channels with a little randomness so it
+   looks like audio; the spectrum maps each channel's period (and the noise clock) to a band.
 
 ### What had to change in lsdpack
 
@@ -187,9 +194,11 @@ interrupt instead (measured with LSDj 9.3.9: no LCD interrupts, 360 timer interr
 on DMG), so recordings had no steps at all and played back as one burst. The
 [M64GitHub/lsdpack](https://github.com/M64GitHub/lsdpack) fork adds `-t` (mark steps on the
 timer interrupt) and `-l` (cut songs), builds with RGBDS 1.0 and CMake 4, and its player writes
-LSDj 9.x's wave reloads in LSDj's order. lsdj-album records with `lsdpack -r -d -t` (every write
-with its cycle) and plays with its own player: lsdpack's format keeps which step a write belongs
-to, not when in the step it happened.
+LSDj 9.x's wave reloads in LSDj's order, and its raw log (`-r`) keeps counting cycles when the
+emulator resets its cycle counter (after about 512 s of recording; songs recorded after that had
+broken timing). lsdj-album records with `lsdpack -r -d -t` (every write with its cycle) and plays
+with its own player: lsdpack's format keeps which step a write belongs to, not when in the step it
+happened.
 
 ## Testing without a Game Boy
 
@@ -206,8 +215,10 @@ this way.
 LSDj. `make prof` runs each scene for about five seconds on a profiling build of the same emulator and
 lists where the CPU time goes (the idle time shows as `MainLoop`). `make timing` checks the
 music: in each scene, the ROM's sound register writes (`gbshot --writes`) against LSDj's own,
-write by write: all must be there, in order, and how far off LSDj's times they are. `DEBUG=1`
-shows the load on the Game Boy itself, on the song name line.
+write by write: all must be there, in order, and how far off LSDj's times they are (note
+triggers and pitch writes separately). `make modelcheck` checks the packer's model of the player:
+every write of the bare ROM must land on the cycle the packer predicted. `DEBUG=1` shows the load
+on the Game Boy itself, on the song name line.
 
 ## Files
 
