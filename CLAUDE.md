@@ -56,9 +56,12 @@ get dropped (the table buffers just repeat a frame, visible as a hitch in scroll
   calls `TpVizUpdate` once per frame, which replays the queued groups into `VizOnWrite`/`VizBurst`
   (`viz.s`). The music never waits for the visualizer (it used to: backlogs, lost overflows).
   Only NRx2 writes and triggers go through `VizOnWrite`, the rest is stored inline; a wave reload
-  leaves its number and the wave is copied once per frame. No new group from screen line
-  `TP_VIZ_LINE` on: without that limit one late frame meant two frames of groups in the next pass,
-  which was late again (dense songs ran at 30 fps for seconds, whatever a few saved cycles did).
+  leaves its number and the wave is copied once per frame. At most `TP_VIZ_MAX` (8) groups per call,
+  more only when the queue fills up: without that limit one late frame meant two frames of groups in
+  the next pass, which was late again (dense songs, 6-7 groups a frame, ran at 30 fps for seconds,
+  whatever a few saved cycles did). Near that tipping point one `make drops` run is luck: compare
+  several start timings. `VizCatchUp` also runs while a scene loads (`VramCopy`/`VramFill`: every 256
+  bytes), or the queue overflows.
 - Raster engine (`main.s`): per scanline SCX/SCY/BGP/LCDC from 4 page-aligned tables, two
   buffers at $D000/$D400 (`T_SCX..T_LCDC` page offsets). Scenes write the back buffer; the VBlank
   ISR swaps when `hReady` is set (main loop waits for it to clear). The STAT ISR (mode-0 HBlank,
@@ -90,7 +93,9 @@ get dropped (the table buffers just repeat a frame, visible as a hitch in scroll
 ## Invariants (break these and things fail silently)
 
 - `VizRegs` is 256-byte aligned and indexed by register low byte ($10-$3F); `VizNewNote`
-  must directly follow `VizVol` (VizOnWrite adds 4). `VizKind` (ROM0, aligned) marks the
+  must directly follow `VizVol` (VizOnWrite adds 4), `VizOn` follows it (adds 8): a channel is on
+  from its trigger until DAC off or NR52 (first write of every song); NRx2 writes to one that is
+  off do nothing (LSDj fades silent channels at a song's start: the meter showed a false level). `VizKind` (ROM0, aligned) marks the
   registers VizOnWrite analyses (1 = NRx2, 2 = NRx4 with trigger); the rest are just stored.
 - `VizOnWrite` preserves bc, de, hl (`TpVizGroup` keeps the count in b and the stream in hl).
 - UI reads/writes of `VizVol`/`VizNewNote` happen in the VBlank ISR (`LevelsVBlank`), skipped
@@ -122,7 +127,8 @@ get dropped (the table buffers just repeat a frame, visible as a hitch in scroll
   Rules that keep it so: IF is never read-modify-written blindly (`DROP_STAT_IRQ` lets a due
   TIMA overflow happen first, or its request is wiped); the VBlank ISR keeps interrupts off only
   for swap, line 0, STAT setup and OAM DMA; VRAM copies open `VBLANK_WINDOW`s between rows and
-  give up (dirty again) when VBlank is over; `LevelsVBlank` blocks one channel at a time. Raster
+  give up when VBlank is over and go on with the next row the next time (starting over, the last
+  rows never came in dense songs); `LevelsVBlank` blocks one channel at a time. Raster
   scenes still delay groups (scene 5: a few % > 2000 cycles, at LY 16-63 and 112-153).
 - The VBlank ISR sets line 0's registers every frame, also when it doesn't swap (late frame):
   the raster may have stopped early with other values (CRACKTRO showed scroller tiles on line 0).

@@ -13,6 +13,10 @@ SECTION "viz_hooks",ROM0
 ;                  note trigger -> initial volume from NRx2; NRx2 writes while
 ;                  playing -> DMG "zombie mode" (how LSDj does soft envelopes)
 ;   VizNewNote[ch] set on note trigger; the UI clears it
+;   VizNewWave     set when the wave in VizRegs+$30 is new; the UI clears it
+;   VizOn[ch]      1 = the channel plays (not WAV): from a trigger until its DAC
+;                  is switched off or the chip is (NR52, before every song).
+;                  Volume writes to a channel that is off do nothing.
 ; IN: c = register ($10-$3F), a = value. Preserves bc, de, hl.
 ; Most writes only need storing (fast path); VizKind marks the others.
 VizOnWrite::
@@ -56,6 +60,27 @@ VizOnWrite::
     jr  z,.env
     cp  $23
     jr  z,.trig
+    cp  $3F             ; the last byte of a wave written one by one
+    jr  nz,.nr52
+    ld  a,1
+    ld  [VizNewWave],a
+    jr  .done
+.nr52                   ; NR52: the player switches the chip off and on before
+    push bc             ; every song: registers 0, all channels off
+    ld  hl,VizRegs + $10
+    ld  b,$26 - $10
+    xor a
+.power
+    ld  [hl+],a
+    dec b
+    jr  nz,.power
+    ld  hl,VizVol
+    ld  b,VizOn + 4 - VizVol
+.off
+    ld  [hl+],a
+    dec b
+    jr  nz,.off
+    pop bc
 .done
     pop de
     pop hl
@@ -78,6 +103,12 @@ VizOnWrite::
     ld  e,a
     and $F8
     jr  z,.trig_vol     ; DAC off: silent (a = 0)
+    ld  a,VizOn - VizVol
+    add l
+    ld  l,a
+    ld  [hl],1
+    sub VizOn - VizVol
+    ld  l,a
     ld  a,e
     swap a
     and $0F
@@ -93,9 +124,20 @@ VizOnWrite::
     ld  a,d
     and $F8
     jr  nz,.dac_on
-    ld  [hl],a          ; DAC off: silent
+    ld  [hl],a          ; DAC off: silent until the next trigger
+    ld  de,VizOn - VizVol
+    add hl,de
+    ld  [hl],a
     jr  .done
 .dac_on
+    push hl
+    ld  a,VizOn - VizVol
+    add l
+    ld  l,a
+    ld  a,[hl]
+    pop hl
+    and a
+    jr  z,.done         ; the channel is off
     ld  a,e
     and $07
     ld  a,[hl]
@@ -172,6 +214,15 @@ VizBurst::
 .chan
     ld  a,l
     ldh [hVizTmp],a     ; VizVol[channel]
+    add VizOn - VizVol
+    ld  l,a
+    ld  h,HIGH(VizOn)
+    ld  a,[hl]
+    and a
+    ld  l,c
+    jr  z,.plain        ; the channel is off: only the last value counts
+    ldh a,[hVizTmp]
+    ld  l,a
     push bc
     ld  h,HIGH(VizRegs)
     ld  a,[hl]          ; volume
@@ -217,8 +268,23 @@ VizBurst::
     ld  l,a
     and $F8
     jr  nz,.dac_on
-    ld  h,a             ; DAC off: silent
-    jr  .done_one
+    ldh a,[hVizTmp]     ; DAC off: silent until the next trigger, whatever
+    add VizOn - VizVol  ; else the burst writes
+    ld  l,a
+    ld  h,HIGH(VizOn)
+    ld  [hl],0
+    dec b
+    ld  a,b             ; its last value
+    add e
+    ld  e,a
+    adc d
+    sub e
+    ld  d,a
+    dec de
+    ld  a,[de]
+    ld  c,a
+    ld  h,0
+    jr  .end
 .dac_on
     ld  a,c
     and $07
@@ -259,9 +325,9 @@ VizBurst::
     ret
 
 SECTION "viz_kind",ROM0,ALIGN[8]
-VizKind::           ; 1 = envelope register, 2 = note start register, 0 = just store
+VizKind::           ; 1 = envelope register, NR52, end of a wave, 2 = note start register, 0 = just store
     FOR REG, $40
-        IF REG == $12 || REG == $17 || REG == $21
+        IF REG == $12 || REG == $17 || REG == $21 || REG == $26 || REG == $3F
             db  1
         ELIF REG == $14 || REG == $19 || REG == $1E || REG == $23
             db  2
@@ -278,6 +344,10 @@ VizVol::            ; PU1 PU2 WAV NOI
     ds  4
 VizNewNote::        ; must follow VizVol
     ds  4
+VizOn::             ; must follow VizNewNote
+    ds  4
+VizNewWave::        ; 1 = the wave in VizRegs+$30 changed; the UI clears it
+    ds  1
 
 SECTION "viz_hram",HRAM
 hVizTmp:            ; VizBurst

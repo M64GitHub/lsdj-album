@@ -441,32 +441,58 @@ TpVizQueue:
 ; others are stored here; waves once at the end). Banks: sets hUiBank
 ; before switching, so a music tick in between puts back the right one; the
 ; UI's bank is mapped again at the end. SIDE EFFECTS: trashes af, bc, de, hl
-DEF TP_VIZ_LINE EQU 60          ; no new group from this screen line on
+; At most TP_VIZ_MAX groups per call, the rest waits for the next frame: after a
+; late frame two frames of groups wait here, and replaying them all made the
+; next frame late too, and so on. (Dense songs have 6-7 groups a frame for
+; seconds: one per LSDj tick.) More only when the queue fills up.
+DEF TP_VIZ_MAX   EQU 8
+DEF TP_VIZ_FULL  EQU 44         ; from this many waiting groups on ...
+DEF TP_VIZ_MAX2  EQU 16         ; ... this many
 TpVizUpdate::
         ldh a,[hUiBank]
         push af
-.next:
         ld  a,[TpVizTail]
         ld  l,a
         ld  a,[TpVizHead]
+        sub l                   ; waiting groups * 4
+        cp  TP_VIZ_MAX * 4 + 1
+        jr  c,.stop
+        cp  TP_VIZ_FULL * 4
+        ld  a,TP_VIZ_MAX * 4
+        jr  c,.stop
+        ld  a,TP_VIZ_MAX2 * 4
+.stop:
+        add l
+        ld  [TpVizStop],a
+.next:
+        ld  a,[TpVizTail]
+        ld  l,a
+        ld  a,[TpVizStop]
         cp  l
         jr  z,.done
         ld  h,HIGH(TpVizQ)
         ld  a,[hl+]
-        ld  [TpVizBank],a
         inc l                   ; (banks < 256)
+        ld  b,a
+        ldh a,[hUiBank]         ; the bank mapped now (a music tick puts it back)
+        cp  b
+        jr  z,.mapped
+        ld  a,b
+        ldh [hUiBank],a
+        ld  [$2000],a
+        xor a
+        ld  [$3000],a
+.mapped:
         ld  a,[hl+]
-        ld  [TpVizPtr],a
+        ld  e,a
         ld  a,[hl+]
-        ld  [TpVizPtr+1],a
+        ld  d,a
         ld  a,l
         ld  [TpVizTail],a       ; copied: the slot may be reused
+        ld  h,d
+        ld  l,e
         call TpVizGroup
-        ldh a,[$FF44]           ; LY: time limit. After a late frame two frames of
-        cp  144                 ; groups wait here; replaying them all made the
-        jr  nc,.next            ; next frame late too, and so on. The rest
-        cp  TP_VIZ_LINE         ; waits for the next frame.
-        jr  c,.next
+        jr  .next
 .done:
         ld  hl,TpVizWaveNew     ; the last wave loaded, into VizRegs' wave RAM
         ld  a,[hl]
@@ -486,6 +512,8 @@ TpVizUpdate::
             ld  [de],a
             inc e
         ENDR
+        ld  a,1
+        ld  [VizNewWave],a
 .no_wave:
         pop af
         ldh [hUiBank],a
@@ -494,9 +522,8 @@ TpVizUpdate::
         ld  [$3000],a
         ret
 
-; one group (TpVizBank/Ptr up to its end) into the visualizer
+; one group (hl = its start, bank mapped) up to its end into the visualizer
 TpVizGroup:
-        call .map
 .tok:                           ; in the order of how often they come
         ld  a,[hl+]
         cp  $81                 ; one write
@@ -630,25 +657,12 @@ TpVizGroup:
         ld  [VizRegs+$1A],a
         jp  .tok
 .next_bank:
-        ld  hl,TpVizBank
-        inc [hl]
-        ld  a,LOW($4000)
-        ld  [TpVizPtr],a
-        ld  a,HIGH($4000)
-        ld  [TpVizPtr+1],a
-        call .map
+        ldh a,[hUiBank]
+        inc a
+        ldh [hUiBank],a
+        ld  [$2000],a           ; ($3000 is 0)
+        ld  hl,$4000
         jp  .tok
-.map:                           ; hl = TpVizPtr, its bank mapped
-        ld  a,[TpVizPtr]
-        ld  l,a
-        ld  a,[TpVizPtr+1]
-        ld  h,a
-        ld  a,[TpVizBank]
-        ldh [hUiBank],a         ; a music tick puts this one back
-        ld  [$2000],a
-        xor a
-        ld  [$3000],a
-        ret
     ENDC
 
 
@@ -665,10 +679,8 @@ TpVizHead:              ; queue: TpTick adds at head, TpVizUpdate takes at tail
 TpVizTail:
     ds  1
     IF DEF(TP_ALBUM)
-TpVizBank:              ; TpVizUpdate's position
+TpVizStop:              ; TpVizUpdate stops at this queue position
         ds  1
-TpVizPtr:
-        ds  2
 TpVizWave:              ; the last wave reload's wave number ...
         ds  2
 TpVizWaveNew:           ; ... still to be copied

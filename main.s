@@ -123,6 +123,7 @@ Start:
     jr  c,.wait_vblank
     xor a
     ldh [rLCDC],a
+    ldh [rIE],a                 ; (a flash cart's menu may leave some on)
 
     ; clear RAM: UI variables, the player's viz shadow, scene RAM, HRAM
     ld  hl,VarsStart
@@ -130,7 +131,7 @@ Start:
     xor a
     call MemFill
     ld  hl,VizRegs
-    ld  bc,VizNewNote + 4 - VizRegs
+    ld  bc,VizNewWave + 1 - VizRegs
     xor a
     call MemFill
     ld  hl,SceneRam
@@ -275,13 +276,7 @@ MainLoop:
     ENDC
     call ReadInput
     call CheckSongChange
-    ldh a,[hInTick]             ; the visualizer catches up with the music
-    inc a                       ; (VizVol may be half-written: no LevelsVBlank)
-    ldh [hInTick],a
-    call TpVizUpdate
-    ldh a,[hInTick]
-    dec a
-    ldh [hInTick],a
+    call VizCatchUp
     call UpdateLevels
     call SceneControl
     IF DEBUG_CPU
@@ -305,6 +300,30 @@ MainLoop:
 
 CallHL:
     jp  hl
+
+; The visualizer catches up with the music; also while a scene loads (several
+; frames: the queue would overflow in dense songs). TRASHES af, bc, de, hl
+VizCatchUpKeep:                 ; (this one keeps bc, de, hl)
+    push bc
+    push de
+    push hl
+    call VizCatchUp
+    pop hl
+    pop de
+    pop bc
+    ret
+VizCatchUp:
+    ldh a,[rIE]                 ; not while booting: no queue yet
+    and IEF_TIMER
+    ret z
+    ldh a,[hInTick]             ; VizVol may be half-written: no LevelsVBlank
+    inc a
+    ldh [hInTick],a
+    call TpVizUpdate
+    ldh a,[hInTick]
+    dec a
+    ldh [hInTick],a
+    ret
 
 NoVBlank:
     ret
@@ -589,7 +608,9 @@ EnterScene:
     ld  bc,(32 - SCENE_ROW) * 32
     ld  e,0
     call VramFill
+    call VizCatchUp
     call RasterDefaults
+    call VizCatchUp
     ld  hl,SceneTimer
     xor a
     ld  [hl+],a
@@ -619,6 +640,7 @@ EnterScene:
     ld  h,d
     ld  l,e
     call CallHL
+    call VizCatchUp
     pop bc
     ld  a,b
     ldh [hSceneVBlank + 1],a
@@ -1030,6 +1052,11 @@ MACRO ENV_STEP
     and $07                     ; pace 0 = no automatic envelope
     jr  z,.done\@
     ld  b,a
+    ld  a,[VizOn + \1]          ; (a channel that is off stays silent)
+    and a
+    jr  z,.done\@
+    ld  a,b
+    ld  b,a
     ld  a,[EnvCnt + \1]
     inc a
     cp  b
@@ -1110,22 +1137,17 @@ UpdateLevels:
     ENDR
     ei
 
-    ; WAV (every 4th frame): loudness = peak-to-peak of the 32 samples in wave
-    ; RAM (synth waveform or the current drum-kit chunk), scaled by NR32's
-    ; output level, while the DAC (NR30 bit 7) is on
+    ; WAV: loudness = peak-to-peak of the 32 samples in wave RAM (synth waveform
+    ; or the current drum-kit chunk; scanned when it changed, at most every 4th
+    ; frame), scaled by NR32's output level, while the DAC (NR30 bit 7) is on
     ld  a,[Frame]
     and 3
-    jr  nz,.wav_done
-    ld  a,[VizRegs + $1A]
-    bit 7,a
-    ld  a,0
-    jr  z,.wav_set
-    ld  a,[VizRegs + $1C]
-    swap a
-    rra
-    and 3                       ; NR32 bits 6-5: 0 = mute, 1 = 100%, 2 = 50%, 3 = 25%
-    jr  z,.wav_set
-    push af
+    jr  nz,.wav_scanned
+    ld  hl,VizNewWave
+    ld  a,[hl]
+    and a
+    jr  z,.wav_scanned
+    ld  [hl],0
     ld  hl,VizRegs + $30
     ld  bc,$0F00                ; b = min, c = max
     ld  e,16
@@ -1145,19 +1167,26 @@ UpdateLevels:
     jr  nc,.wav_amp
     xor a
 .wav_amp
-    ld  b,a
-    pop af
-    dec a                       ; shift right 0, 1 or 2 times
-    ld  c,a
-    ld  a,b
+    ld  [WavAmp],a
+.wav_scanned
+    ld  a,[VizRegs + $1A]
+    bit 7,a
+    ld  a,0
     jr  z,.wav_set
-.wav_shift
-    srl a
+    ld  a,[VizRegs + $1C]
+    swap a
+    rra
+    and 3                       ; NR32 bits 6-5: 0 = mute, 1 = 100%, 2 = 50%, 3 = 25%
+    jr  z,.wav_set
+    ld  c,a
+    ld  a,[WavAmp]
+.wav_shift                      ; shift right 0, 1 or 2 times
     dec c
-    jr  nz,.wav_shift
+    jr  z,.wav_set
+    srl a
+    jr  .wav_shift
 .wav_set
     ld  [Vol + 2],a
-.wav_done
 
     ; shown level: muted if sound is off (NR52) or the channel is panned nowhere (NR51)
     ld  a,[VizRegs + $26]
@@ -1319,10 +1348,13 @@ VramCopy::
     ei
     dec bc
     dec bc
-    ld  a,b
-    or  c
+    ld  a,c
+    and a
     jr  nz,VramCopy
-    ret
+    or  b
+    ret z
+    call VizCatchUpKeep         ; every 256 bytes
+    jr  VramCopy
 
 ; fill bc bytes at hl with e
 VramFill::
@@ -1337,10 +1369,13 @@ VramFill::
     ei
     dec bc
     dec bc
-    ld  a,b
-    or  c
+    ld  a,c
+    and a
     jr  nz,VramFill
-    ret
+    or  b
+    ret z
+    call VizCatchUpKeep         ; every 256 bytes
+    jr  VramFill
 
 ; [hl] = a; preserves bc, de, hl
 VramPut::
@@ -1440,6 +1475,7 @@ Energy::     ds 1               ; sum of Disp, 0-60
 Beat::       ds 1               ; > 0 on a beat: the jump in energy
 BeatGap:     ds 1
 ChanStateEnd:
+WavAmp:      ds 1               ; peak-to-peak of the wave in VizRegs, 0-15 (stays on a new song)
 NameBuf::    ds NAME_LEN
 VarsEnd:
 

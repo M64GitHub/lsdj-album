@@ -421,26 +421,47 @@ ClassicUpdate::
     jp  StarsUpdate
 
 ; a row at a time; a music tick may run in between (VBLANK_WINDOW), and if
-; VBlank is over then, the copy is done again next frame
+; VBlank is over then, the next copy goes on with the next row (starting over,
+; the last row never came in dense songs)
 ClassicVBlank::
     ld  a,[MetersDirty]
     and a
     ret z
     xor a
     ld  [MetersDirty],a
-    ld  hl,MeterBuf
-    FOR ROW, 4
-        IF ROW
-            VBLANK_WINDOW .meters_later
-        ENDC
-        ld  de,SCRN_ROW (METER_ROW + ROW) + METER_COL
-        REPT SEGS
-            ld  a,[hl+]
-            ld  [de],a
-            inc e
-        ENDR
+    ld  c,4
+.row
+    ld  a,[MeterRow]
+    ld  e,a
+    inc a
+    and 3
+    ld  [MeterRow],a
+    ASSERT SEGS == 15
+    ld  a,e                     ; hl = MeterBuf + 15 * row
+    swap a
+    sub e
+    add LOW(MeterBuf)
+    ld  l,a
+    adc HIGH(MeterBuf)
+    sub l
+    ld  h,a
+    ld  a,e                     ; de = the row's first segment in the map
+    swap a
+    add a
+    add LOW(SCRN_ROW METER_ROW + METER_COL)
+    ld  e,a
+    adc HIGH(SCRN_ROW METER_ROW + METER_COL)
+    sub e
+    ld  d,a
+    REPT SEGS
+        ld  a,[hl+]
+        ld  [de],a
+        inc e
     ENDR
-    ret
+    dec c
+    ret z
+    VBLANK_WINDOW .meters_later
+    jr  .row
 .meters_later
     ld  a,1
     ld  [MetersDirty],a
@@ -1216,7 +1237,6 @@ SpecBars:
 SpecRender:
     ld  a,[Frame]
     and 1
-    ld  [SpecHalf],a
     jr  z,.first
     ld  a,BARS / 2
 .first
@@ -1302,44 +1322,50 @@ SpectrumVBlank::
     ret z
     xor a
     ld  [SpecDirty],a
-    ld  a,[SpecHalf]
-    and a
-    jr  nz,.second
-    ld  hl,BarBuf
-    ld  de,SCRN_ROW 9
-    jr  .copy
-.second
-    ld  hl,BarBuf + BARS / 2
-    ld  de,SCRN_ROW 9 + BARS / 2
-.copy
-    ld  c,BAR_ROWS
-.row
-    ld  a,c                     ; a music tick may run between rows
-    cp  BAR_ROWS
-    jr  z,.first_row
-    VBLANK_WINDOW .later
-.first_row
+    ld  c,BAR_ROWS              ; half the bars = 6 of the 12 half rows, always
+.row                            ; going on where the last copy stopped
+    ld  a,[SpecSeg]
+    ld  e,a
+    inc a
+    cp  2 * BAR_ROWS
+    jr  c,.seg
+    xor a
+.seg
+    ld  [SpecSeg],a
+    ld  a,e
+    add a
+    add a
+    add LOW(SpecSegs)
+    ld  l,a
+    adc HIGH(SpecSegs)
+    sub l
+    ld  h,a
+    ld  a,[hl+]                 ; de = in the map, hl = in BarBuf
+    ld  e,a
+    ld  a,[hl+]
+    ld  d,a
+    ld  a,[hl+]
+    ld  h,[hl]
+    ld  l,a
     REPT BARS / 2
         ld  a,[hl+]
         ld  [de],a
         inc e
     ENDR
-    ld  a,l
-    add BARS / 2
-    ld  l,a
-    adc h
-    sub l
-    ld  h,a
-    ld  a,e
-    add 32 - BARS / 2
-    ld  e,a
     dec c
-    jr  nz,.row
-    ret
+    ret z
+    VBLANK_WINDOW .later
+    jr  .row
 .later                          ; VBlank is over: the rest next frame
     ld  a,1
     ld  [SpecDirty],a
     ret
+
+SpecSegs:                       ; half rows: left 0-5, right 6-11
+    FOR SEG, 2 * BAR_ROWS
+        dw  SCRN_ROW (9 + SEG % BAR_ROWS) + SEG / BAR_ROWS * (BARS / 2)
+        dw  BarBuf + SEG % BAR_ROWS * BARS + SEG / BAR_ROWS * (BARS / 2)
+    ENDR
 
 BarRows:                        ; per height 0..48: tiles of the 6 rows, bottom first
     FOR BH, 49
@@ -1891,6 +1917,7 @@ StarBoost:    ds 1
 UNION
 ; CLASSIC
 MetersDirty:  ds 1
+MeterRow:     ds 1              ; VBlank copy: next row
 BurstT:       ds 1
 BurstWait:    ds 1
 BobAmpX:      ds 1
@@ -1911,7 +1938,7 @@ NEXTU
 SpecH:        ds BARS
 SpecP:        ds BARS
 SpecHold:     ds BARS
-SpecHalf:     ds 1
+SpecSeg:      ds 1              ; VBlank copy: next half row, 0-11
 SpecX:        ds 1
 SpecN:        ds 1
 SpecDirty:    ds 1
