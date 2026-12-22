@@ -8,7 +8,7 @@
 ; buffers), Update (every frame: the back table buffer, sprites, RAM buffers)
 ; and VBlank (ROM0, short: copies RAM buffers to VRAM).
 ;
-;   1 CLASSIC   the original screen: waveform + LED meters, stars, the logo
+;   1 CLASSIC   LED meters, LED blocks dancing on a Lissajous curve, stars; the logo
 ;               sways and does a tech-tech now and then (and on a new song)
 ;   2 SCOPE     a big waveform mirrored by the raster (SCY per line), smooth
 ;               scrolling, four squares that light up with the channels
@@ -362,16 +362,19 @@ StarsUpdate:
     ret
 
 ; ===========================================================================
-; 1 CLASSIC: logo, scrolling waveform, LED meters
+; 1 CLASSIC: logo, LED meters, and LED blocks that dance on a Lissajous
+; curve in the band between the song name and the meters (lines 72-111)
 
-DEF WAVE_ROW  EQU 9             ; 4 rows: outer-up, inner-up, inner-down, outer-down
-DEF WAVE_COL  EQU 1
-DEF WAVE_W    EQU 18            ; tiles, 2 samples each
-DEF WAVE_N    EQU WAVE_W * 2    ; samples of history
 DEF METER_ROW EQU 14            ; 4 rows: PU1 PU2 WAV NOI
 DEF LABEL_COL EQU 1
 DEF METER_COL EQU 4
 DEF SEGS      EQU 15            ; one segment per volume step
+DEF BOB_STARS EQU 24            ; stars first in OAM, then the blocks
+DEF BOBS      EQU 16            ; blocks on the curve (<= 6 on a line, + 2 stars)
+DEF BOB_CX    EQU 80            ; centre of the figure (screen pixels)
+DEF BOB_CY    EQU 92
+DEF BOB_DIM   EQU $10           ; OAM attribute: OBP1, in front of the background
+    PALDEF PAL_BOB_DIM, 3, 2, 2, 1  ; a block between its channel's notes
 
 ClassicInit::
     ld  de,GfxClassic
@@ -388,18 +391,14 @@ ClassicInit::
     pop de
     dec c
     jr  nz,.label_row
-    ld  hl,WaveHist
-    ld  bc,WAVE_N
-    ld  a,1
-    call MemFill
-    call RenderWave
     call RenderMeters
     ld  a,1
-    ld  [WaveDirty],a
     ld  [MetersDirty],a
+    ld  a,PAL_BOB_DIM           ; OBP1; the figure unfolds from the centre
+    ld  [ObpBase1],a            ; (scene RAM cleared: amplitudes 0)
     ld  a,LOGO_LINES            ; nothing changes below the logo
     call RasterStop
-    ld  a,24
+    ld  a,BOB_STARS
     ld  bc,104                  ; lines 0-103: not behind the meters
     jp  StarsInit
 
@@ -410,15 +409,10 @@ ClassicUpdate::
     BACK T_BGP, 0
     ld  a,PAL_NORMAL
     FILL 144
-    ld  a,[Frame]               ; waveform and meters on alternate frames
+    call BobsUpdate
+    ld  a,[Frame]               ; meters on odd frames
     and 1
-    jr  nz,.meters
-    call PushWave
-    call RenderWave
-    ld  a,1
-    ld  [WaveDirty],a
-    jp  StarsUpdate
-.meters
+    jp  z,StarsUpdate
     call RenderMeters
     ld  a,1
     ld  [MetersDirty],a
@@ -427,29 +421,6 @@ ClassicUpdate::
 ; a row at a time; a music tick may run in between (VBLANK_WINDOW), and if
 ; VBlank is over then, the copy is done again next frame
 ClassicVBlank::
-    ld  a,[WaveDirty]
-    and a
-    jp  z,.not_wave
-    xor a
-    ld  [WaveDirty],a
-    ld  hl,WaveBuf
-    FOR ROW, 4
-        IF ROW
-            VBLANK_WINDOW .wave_later
-        ENDC
-        ld  de,SCRN_ROW (WAVE_ROW + ROW) + WAVE_COL
-        REPT WAVE_W
-            ld  a,[hl+]
-            ld  [de],a
-            inc e
-        ENDR
-    ENDR
-    ret
-.wave_later
-    ld  a,1
-    ld  [WaveDirty],a
-    ret
-.not_wave
     ld  a,[MetersDirty]
     and a
     ret z
@@ -529,82 +500,193 @@ TechBurst:
     ld  [LogoWob],a
     ret
 
-; Waveform: history of the combined level, newest on the right
-PushWave:
-    ld  a,[Energy]              ; 0..60
-    ld  hl,AmpTab               ; -> amplitude 0..8 in 2-pixel steps
+; Lissajous blocks: BOBS LED blocks spaced evenly along the curve
+; x = sin(a * s + m), y = sin(b * s). They travel along it (s) while its shape
+; morphs (m). Block i belongs to channel i & 3: its size follows the channel's
+; level, it is lit while the channel's last note fades (OBP0) and dim
+; otherwise (OBP1). Louder music widens the figure and speeds it up, a beat
+; kicks it along. a:b changes with the song (BobRatios).
+BobsUpdate:
+    ld  a,[Energy]              ; size: x 32..77 (<= 79), y 6..14 px, eased 1 px a frame
+    ld  b,a
+    srl a
+    srl a
+    ld  c,a
+    ld  a,b
+    srl a
+    add c
+    add 32                      ; 32 + 3 * energy / 4
+    ld  hl,BobAmpX
+    call EaseTo
+    ld  a,b
+    srl a
+    srl a
+    srl a
+    ld  c,a
+    srl a
+    srl a
+    add c
+    add 6                       ; 6 + 5 * energy / 32
+    ld  hl,BobAmpY
+    call EaseTo
+
+    ld  a,[Beat]
+    and a
+    jr  z,.no_beat
+    ld  a,24
+    ld  [BobKick],a
+.no_beat
+    ld  a,[Energy]              ; speed along the curve (1/256 of a place a
+    ld  l,a                     ; frame): 96 + 4 * energy + 8 * kick
+    ld  h,0
+    add hl,hl
+    add hl,hl
+    ld  de,96
+    add hl,de
+    ld  a,[BobKick]
+    and a
+    jr  z,.move
+    dec a
+    ld  [BobKick],a
+    ld  e,a
+    ld  d,0
+    REPT 3
+        sla e
+        rl  d
+    ENDR
+    add hl,de
+.move
+    ld  a,[BobT]
     add l
-    ld  l,a
+    ld  [BobT],a
+    ld  a,[BobT + 1]
     adc h
+    ld  [BobT + 1],a
+    ld  hl,BobM                 ; the shape morphs slowly
+    ld  a,[hl]
+    add 80
+    ld  [hl+],a
+    jr  nc,.ratio
+    inc [hl]
+.ratio
+    ld  a,[Song]                ; this song's frequencies
+    and 3
+    add a
+    add LOW(BobRatios)
+    ld  l,a
+    adc HIGH(BobRatios)
     sub l
     ld  h,a
+    ld  a,[hl+]
+    ld  [BobA],a
     ld  a,[hl]
-    ld  c,a                     ; texture: take off 0..amp/2 at random
-    srl a
-    ld  b,a
-    call Random
-    and 3
-    cp  b
-    jr  c,.tex_ok
-    ld  a,b
-.tex_ok
-    ld  b,a
-    ld  a,c
-    sub b
-    jr  nz,.nonzero
-    inc a                       ; keep a thin line in silence
-.nonzero
-    ld  b,a
+    ld  [BobB],a
 
-    ld  hl,WaveHist             ; scroll left by one sample
-    ld  c,WAVE_N - 1
-.shift
-    inc hl
-    ld  a,[hl-]
-    ld  [hl+],a
-    dec c
-    jr  nz,.shift
-    ld  [hl],b
+    FOR CH, 4                   ; per channel: size from its level, lit while
+        ld  a,[Disp + CH]       ; its last note is still loud
+        ld  b,SPR_BOB           ; level 0-4: small, 5-9: medium, 10-15: big
+        cp  5
+        jr  c,.size\@
+        inc b
+        cp  10
+        jr  c,.size\@
+        inc b
+.size\@:
+        ld  a,[Pulse + CH]
+        cp  5
+        ld  a,BOB_DIM
+        jr  c,.dim\@
+        xor a
+.dim\@:
+        FOR I, CH, BOBS, 4      ; blocks CH, CH + 4, ...
+            ld  [ShadowOAM + (BOB_STARS + I) * 4 + 3],a
+        ENDR
+        ld  a,b
+        FOR I, CH, BOBS, 4
+            ld  [ShadowOAM + (BOB_STARS + I) * 4 + 2],a
+        ENDR
+    ENDR
+
+    ld  a,[BobT + 1]            ; y of block i: SinTab page BobAmpY at
+    ld  b,a                     ; b * (T + i * 256 / BOBS)
+    ld  a,[BobB]
+    ld  d,a
+    call TimesB
+    ld  c,a
+    ld  a,[BobB]
+    swap a
+    ld  b,a                     ; step between blocks: 16 * b
+    ld  a,[BobAmpY]
+    add HIGH(SinTab)
+    ld  h,a
+    FOR I, BOBS
+        ld  l,c
+        ld  a,[hl]
+        add BOB_CY + 16 - 3     ; OAM Y: the block's centre is row 3
+        ld  [ShadowOAM + (BOB_STARS + I) * 4],a
+        IF I < BOBS - 1
+            ld  a,c
+            add b
+            ld  c,a
+        ENDC
+    ENDR
+
+    ld  a,[BobT + 1]            ; x of block i: BobAmpX * sin(a * (T + i *
+    ld  b,a                     ; 256 / BOBS) + M), as SinX16 page amp / 16
+    ld  a,[BobA]                ; + SinTab page amp & 15
+    ld  d,a
+    call TimesB
+    ld  b,a
+    ld  a,[BobM + 1]
+    add b
+    ld  c,a
+    ld  a,[BobA]
+    swap a
+    ld  b,a                     ; step between blocks: 16 * a
+    ld  a,[BobAmpX]
+    ld  e,a
+    swap a
+    and 15
+    add HIGH(SinX16)
+    ld  d,a
+    ld  a,e
+    and 15
+    add HIGH(SinTab)
+    ld  e,a
+    FOR I, BOBS
+        ld  l,c
+        ld  h,d
+        ld  a,[hl]
+        ld  h,e
+        add [hl]
+        add BOB_CX + 8 - 3      ; OAM X: the block's centre is column 3
+        ld  [ShadowOAM + (BOB_STARS + I) * 4 + 1],a
+        IF I < BOBS - 1
+            ld  a,c
+            add b
+            ld  c,a
+        ENDC
+    ENDR
     ret
 
-; \1 = index table, \2 = up row, \3 = mirrored down row
-MACRO WAVE_PASS
-    ld  hl,WaveHist
-    ld  de,WaveBuf + \2 * WAVE_W
-    ld  c,WAVE_W
-.col\@:
-    ld  a,[hl+]                 ; left sample
-    swap a
-    ld  b,a
-    ld  a,[hl+]                 ; right sample
-    or  b
-    push hl
-    ld  l,a
-    ld  h,HIGH(\1)
-    ld  a,[hl]                  ; tile offset for this pair
-    pop hl
-    ld  b,a
-    add WAVE_UP
-    ld  [de],a
-    push de
-    ld  a,e
-    add (\3 - \2) * WAVE_W
-    ld  e,a
-    jr  nc,.no_carry\@
-    inc d
-.no_carry\@:
-    ld  a,b
-    add WAVE_DN
-    ld  [de],a
-    pop de
-    inc de
-    dec c
-    jr  nz,.col\@
-ENDM
+; a = b * d (d = 1..3), mod 256
+TimesB:
+    xor a
+.add
+    add b
+    dec d
+    jr  nz,.add
+    ret
 
-RenderWave:
-    WAVE_PASS WaveOuterTab, 0, 3
-    WAVE_PASS WaveInnerTab, 1, 2
+; [hl] one step toward a
+EaseTo:
+    cp  [hl]
+    ret z
+    jr  c,.down
+    inc [hl]
+    ret
+.down
+    dec [hl]
     ret
 
 ; LED meters: lit up to the level, peak segment lighter
@@ -638,9 +720,8 @@ RenderMeters:
 Labels:
     db  "PU1", "PU2", "WAV", "NOI"
 
-AmpTab:                         ; combined level 0..60 -> round(sqrt(1.2 * level)), max 8
-    db  0, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6
-    db  6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
+BobRatios:                      ; x:y frequencies of the Lissajous curve, by song
+    db  1, 2,  3, 2,  1, 3,  2, 3
 
 ; ===========================================================================
 ; 2 SCOPE: the logo on a figure of eight over the starfield, four channel
@@ -1773,42 +1854,6 @@ ScrollText:
     SCROLL_TEXT
     db  $FF
 
-; Waveform tile offsets (CLASSIC), indexed by (left << 4) | right with
-; amplitudes 0..8 (2-pixel steps, 16 pixels per half). Each tile pair holds
-; 0..4 steps per 4-pixel column: "inner" rows touch the centre line, "outer"
-; rows extend it.
-SECTION "wave_tables", ROM0, ALIGN[8]
-WaveInnerTab:
-    FOR I, 256
-        DEF TL = I >> 4
-        DEF TR = I & 15
-        IF TL > 4
-            DEF TL = 4
-        ENDC
-        IF TR > 4
-            DEF TR = 4
-        ENDC
-        db  TL * 5 + TR
-    ENDR
-WaveOuterTab:
-    FOR I, 256
-        DEF TL = (I >> 4) - 4
-        DEF TR = (I & 15) - 4
-        IF TL < 0
-            DEF TL = 0
-        ENDC
-        IF TR < 0
-            DEF TR = 0
-        ENDC
-        IF TL > 4
-            DEF TL = 4
-        ENDC
-        IF TR > 4
-            DEF TR = 4
-        ENDC
-        db  TL * 5 + TR
-    ENDR
-
 ; ===========================================================================
 ; RAM
 
@@ -1828,12 +1873,16 @@ StarIdx:      ds 1
 StarBoost:    ds 1
 UNION
 ; CLASSIC
-WaveDirty:    ds 1
 MetersDirty:  ds 1
 BurstT:       ds 1
 BurstWait:    ds 1
-WaveHist:     ds WAVE_N
-WaveBuf:      ds WAVE_W * 4
+BobAmpX:      ds 1
+BobAmpY:      ds 1
+BobKick:      ds 1
+BobT:         ds 2              ; travel along the curve, 8.8
+BobM:         ds 2              ; shape (x phase), 8.8
+BobA:         ds 1
+BobB:         ds 1
 MeterBuf:     ds SEGS * 4
 NEXTU
 ; SCOPE

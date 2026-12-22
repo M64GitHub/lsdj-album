@@ -19,7 +19,7 @@ every sound register when LSDj wrote it: note triggers and pitch changes on LSDj
 - **Works with current LSDj.** Tested with LSDj 9.3.9 and 9.4.2. This needed fixes in lsdpack, see below.
 - **Your logo.** Any small PNG is scaled up and converted to Game Boy tiles; `LOGOGRAD` lays
   raster bands of darker shades over it.
-- **Five scenes that follow the music**, switched live with B: LED meters and waveform, the logo
+- **Five scenes that follow the music**, switched live with B: LED meters and LED blocks dancing on a Lissajous curve, the logo
   flying a figure of eight over the stars above four growing channel squares, a pitch spectrum
   with a water reflection, a synthwave sunset, and a cracktro with copper bars, tech-tech and a
   scroller. Starfield behind everything. All of it is
@@ -50,7 +50,7 @@ Your `.gb` and `.sav` are never modified: recording happens on copies in `work/`
 
 | # | Name | What it shows |
 |---|------|---------------|
-| 1 | `classic` | logo, LED meters per channel, a scrolling waveform; the logo sways and does a tech-tech wobble now and then (and when a song starts) |
+| 1 | `classic` | logo, LED meters per channel, 16 LED blocks on a Lissajous curve (one channel each: size = its level, lit on its notes; wider and faster when the music is louder, a new figure per song); the logo sways and does a tech-tech wobble now and then (and when a song starts) |
 | 2 | `scope` | the logo flies a figure of eight over the starfield (as far as the room beside it allows) and shivers on beats; four squares for PU1, PU2, WAV and NOI in a 2x2 layout grow and light up with their channels |
 | 3 | `spectrum` | 20 bars from the notes the channels play (pitch → band), falling peaks, a rippling reflection; the logo flashes on beats |
 | 4 | `sunset` | a striped sun over a perspective grid; the grid runs faster when the music is louder, sun and horizon flash on beats |
@@ -184,8 +184,8 @@ Flash it with your cartridge's tool.
      volume by one); the same rules are applied to the meter;
    - hardware envelopes are stepped once per frame;
    - WAV shows how loud the wave channel's current waveform or drum-kit sample is.
-   The classic waveform is the combined level of all four channels with a little randomness so it
-   looks like audio; the spectrum maps each channel's period (and the noise clock) to a band.
+   The classic scene's blocks take their size and light from their channel's level and notes, the
+   figure's size and speed from the combined level; the spectrum maps each channel's period (and the noise clock) to a band.
 
 ### What had to change in lsdpack
 

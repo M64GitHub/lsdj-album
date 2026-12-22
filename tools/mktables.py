@@ -14,6 +14,10 @@ for a in range(16):
     pages.append(("SinTab" if a == 0 else None, f"amplitude {a}",
                   [sb(round(a * math.sin(2 * math.pi * i / 256))) for i in range(256)]))
 pages.append(("Sin127", "127 * sin", [sb(round(127 * math.sin(2 * math.pi * i / 256))) for i in range(256)]))
+# SinX16: 5 pages, page k = 16k * sin; + a SinTab page = any amplitude 0..79 (scene 1's blocks)
+for k in range(5):
+    pages.append(("SinX16" if k == 0 else None, f"amplitude {16 * k}",
+                  [sb(round(16 * k * math.sin(2 * math.pi * i / 256))) for i in range(256)]))
 
 # FadeLUT: 4 pages, page L darkens every shade of a palette byte by L steps (3 = black)
 for L in range(4):

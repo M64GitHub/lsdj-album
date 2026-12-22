@@ -69,7 +69,9 @@ get dropped (the table buffers just repeat a frame, visible as a hitch in scroll
   VBlank ISR: swap, OAM DMA, name line, scene VBlank copy (ROM0, short), STAT setup, envelopes.
 - Scenes (`scenes.s`): `SceneTable` init/update/VBlank. Shared: `LogoRaster` (sway, tech-tech,
   LogoY, zoom; sets RasterStart 64 when the logo lines are uniform), stars (sprites behind BG,
-  OAM sorted by layer), `FlashPal`, `LogoBounce`. Scene RAM is a UNION, cleared on entry.
+  OAM sorted by layer), `FlashPal`, `LogoBounce`. CLASSIC's Lissajous blocks: OAM entries 24-39 after
+  the 24 stars, sprite tiles `SPR_BOB` (block 1), x = `SinX16` page + `SinTab` page (amplitude <= 79);
+  <= 6 blocks + 2 stars on a line (DMG shows 10). Scene RAM is a UNION, cleared on entry.
 - VRAM: block 0 = black + logo (LCDC.4=1 on lines 0-63), block 1 = font, star sprites, then
   scene tiles (ids 128+), block 2 = black + scene tiles 1-127 (LCDC.4=0). Colour index 0 is
   black (BGP $1B) so sprites with priority show only on the background.
