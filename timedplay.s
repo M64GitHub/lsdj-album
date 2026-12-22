@@ -96,6 +96,9 @@ TpPlaySong::
     xor a                       ; the visualizer queue starts empty (RAM is
     ld  [TpVizHead],a           ; random at power-on). Not when TpTick goes on
     ld  [TpVizTail],a           ; to the next song: TpVizUpdate may be running
+    IF DEF(TP_ALBUM)
+        ld  [TpVizWaveNew],a
+    ENDC
     pop af
 TpStartSong:
     push bc
@@ -434,9 +437,11 @@ TpVizQueue:
 
     IF DEF(TP_ALBUM)
 ; Main loop, once per frame: replay the groups played since the last call
-; into the visualizer (VizOnWrite per register, in order). Banks: sets hUiBank
+; into the visualizer (in order; VizOnWrite for the registers it analyses, the
+; others are stored here; waves once at the end). Banks: sets hUiBank
 ; before switching, so a music tick in between puts back the right one; the
 ; UI's bank is mapped again at the end. SIDE EFFECTS: trashes af, bc, de, hl
+DEF TP_VIZ_LINE EQU 60          ; no new group from this screen line on
 TpVizUpdate::
         ldh a,[hUiBank]
         push af
@@ -457,8 +462,31 @@ TpVizUpdate::
         ld  a,l
         ld  [TpVizTail],a       ; copied: the slot may be reused
         call TpVizGroup
-        jr  .next
+        ldh a,[$FF44]           ; LY: time limit. After a late frame two frames of
+        cp  144                 ; groups wait here; replaying them all made the
+        jr  nc,.next            ; next frame late too, and so on. The rest
+        cp  TP_VIZ_LINE         ; waits for the next frame.
+        jr  c,.next
 .done:
+        ld  hl,TpVizWaveNew     ; the last wave loaded, into VizRegs' wave RAM
+        ld  a,[hl]
+        and a
+        jr  z,.no_wave
+        ld  [hl],0
+        ld  a,[TpVizWave]
+        ld  e,a
+        ld  a,[TpVizWave+1]
+        ld  d,a
+        call TpWaveBank
+        ldh [hUiBank],a
+        call TpWaveAddr
+        ld  de,VizRegs + $30
+        REPT 16
+            ld  a,[hl+]
+            ld  [de],a
+            inc e
+        ENDR
+.no_wave:
         pop af
         ldh [hUiBank],a
         ld  [$2000],a
@@ -469,27 +497,77 @@ TpVizUpdate::
 ; one group (TpVizBank/Ptr up to its end) into the visualizer
 TpVizGroup:
         call .map
-.tok:
+.tok:                           ; in the order of how often they come
         ld  a,[hl+]
+        cp  $81                 ; one write
+        jr  z,.single
+        and a
+        ret z                   ; end of group
+        cp  TP_PAIR16
+        jr  z,.pair
+        cp  TP_PAIR
+        jr  z,.pair
         bit 7,a
         jr  z,.cmd
         and $7F
         ld  b,a
-.write:
+.write:                         ; most registers are only stored: here, not in
+        ld  a,[hl+]             ; VizOnWrite (busy frames have 60 writes)
+        ld  e,a
+        ld  d,HIGH(VizKind)
+        ld  a,[de]
+        and a
+        jr  nz,.kind
+.store:
+        ld  d,HIGH(VizRegs)
         ld  a,[hl+]
-        ld  c,a
+        ld  [de],a
+        dec b
+        jr  nz,.write
+        jr  .tok
+.kind:
+        dec a                   ; 1 = NRx2, 2 = NRx4
+        jr  z,.analyse
+        bit 7,[hl]              ; NRx4 without a trigger
+        jr  z,.store
+.analyse:
+        ld  c,e
         ld  a,[hl+]
         call VizOnWrite
         dec b
         jr  nz,.write
         jr  .tok
+.single:
+        ld  a,[hl+]
+        ld  e,a
+        ld  d,HIGH(VizKind)
+        ld  a,[de]
+        and a
+        ld  b,1
+        jr  nz,.kind
+        ld  d,HIGH(VizRegs)
+        ld  a,[hl+]
+        ld  [de],a
+        jr  .tok
+.pair:                          ; TP_PAIR(16) n d reg v1 v2
+        inc hl
+        inc hl
+        ld  a,[hl+]
+        ld  e,a
+        ld  d,HIGH(VizRegs)
+        ld  a,[hl+]
+        ld  [de],a              ; NRx3: only stored
+        inc e
+        ld  a,[hl+]
+        bit 7,a
+        jr  nz,.note
+        ld  [de],a              ; NRx4 without a trigger too
+        jr  .tok
+.note:
+        ld  c,e
+        call VizOnWrite         ; (preserves bc, de, hl)
+        jr  .tok
 .cmd:
-        or  a
-        ret z                   ; end of group
-        cp  TP_PAIR
-        jr  z,.pair
-        cp  TP_PAIR16
-        jr  z,.pair
         cp  TP_WAIT
         jr  z,.wait
         cp  TP_BURST
@@ -512,17 +590,6 @@ TpVizGroup:
         ld  a,[hl+]
         call VizOnWrite
         jp  .tok
-.pair:                          ; TP_PAIR(16) n d reg v1 v2
-        inc hl
-        inc hl
-        ld  a,[hl+]
-        ld  c,a
-        ld  a,[hl+]
-        call VizOnWrite         ; (preserves bc, de, hl)
-        inc c
-        ld  a,[hl+]
-        call VizOnWrite
-        jp  .tok
 .burst:                         ; TP_BURST reg n values: the visualizer's burst
         ld  a,[hl+]
         ld  c,a
@@ -540,51 +607,27 @@ TpVizGroup:
         sub l
         ld  h,a
         jp  .tok
-.reload:
-        ld  a,[hl+]             ; wave reload: the writes TpTick made
-        ld  e,a
+.reload:                        ; TP_RELOAD wl wh m51 n d d33 d34 v51 r33 r34:
+        ld  a,[hl+]             ; what the writes TpTick made leave behind
+        ld  [TpVizWave],a       ; the wave: copied once, after the last group
         ld  a,[hl+]
-        ld  d,a
-        ld  a,[hl+]
-        ld  c,$25
-        call VizOnWrite
-        xor a
-        ld  c,$1A
-        call VizOnWrite
-        push hl
-        call TpWaveBank
-        ldh [hUiBank],a
-        call TpWaveAddr
-        ld  de,VizRegs + $30
-        ld  b,16
-.wave:
-        ld  a,[hl+]
-        ld  [de],a
-        inc e
-        dec b
-        jr  nz,.wave
-        call .map_bank
-        pop hl
-        ld  a,$80
-        ld  c,$1A
-        call VizOnWrite
-        inc hl                  ; (n d: the trigger's time)
+        ld  [TpVizWave+1],a
+        ld  a,1
+        ld  [TpVizWaveNew],a
+        ld  [VizNewNote+2],a    ; the reload's trigger
+        inc hl
+        inc hl
+        inc hl
+        inc hl
         inc hl
         ld  a,[hl+]
-        ld  c,$1D
-        call VizOnWrite
+        ld  [VizRegs+$25],a
         ld  a,[hl+]
-        ld  c,$1E
-        call VizOnWrite
+        ld  [VizRegs+$1D],a
         ld  a,[hl+]
-        ld  c,$25
-        call VizOnWrite
-        ld  a,[hl+]
-        ld  c,$1D
-        call VizOnWrite
-        ld  a,[hl+]
-        ld  c,$1E
-        call VizOnWrite
+        ld  [VizRegs+$1E],a
+        ld  a,$80
+        ld  [VizRegs+$1A],a
         jp  .tok
 .next_bank:
         ld  hl,TpVizBank
@@ -600,7 +643,6 @@ TpVizGroup:
         ld  l,a
         ld  a,[TpVizPtr+1]
         ld  h,a
-.map_bank:
         ld  a,[TpVizBank]
         ldh [hUiBank],a         ; a music tick puts this one back
         ld  [$2000],a
@@ -627,6 +669,10 @@ TpVizBank:              ; TpVizUpdate's position
         ds  1
 TpVizPtr:
         ds  2
+TpVizWave:              ; the last wave reload's wave number ...
+        ds  2
+TpVizWaveNew:           ; ... still to be copied
+        ds  1
     ENDC
 
 SECTION "timedplay_vizq", WRAM0, ALIGN[8]

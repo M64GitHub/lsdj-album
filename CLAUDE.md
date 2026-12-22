@@ -12,6 +12,7 @@ and notes: `abtest/` (git-ignored, may hold other people's songs).
     make CONFIG=config-other.mk     # another album's settings (config*.mk are git-ignored)
     make gbshot && make demo  # headless: docs/screenshot.png + docs/demo.gif (scene tour)
     make prof                 # CPU time per routine in each scene (idle = MainLoop)
+    make drops SONG=2 SECS=140 # late frames (picture repeated) per scene; PEAKS=1: what they cost
     make timing               # each scene: ROM's writes vs LSDj's log: all identical, no drift
     make modelcheck           # bare ROM's writes on the M-cycles the packer's cycle model predicted
     make DEBUG=1              # CPU load on the name line: C(ommon) S(cene) M(usic) ticks, L(ate)
@@ -54,6 +55,10 @@ get dropped (the table buffers just repeat a frame, visible as a hitch in scroll
 - Visualizer: `TpTick` queues each non-empty group's start (`TpVizQ`, 64 entries); the main loop
   calls `TpVizUpdate` once per frame, which replays the queued groups into `VizOnWrite`/`VizBurst`
   (`viz.s`). The music never waits for the visualizer (it used to: backlogs, lost overflows).
+  Only NRx2 writes and triggers go through `VizOnWrite`, the rest is stored inline; a wave reload
+  leaves its number and the wave is copied once per frame. No new group from screen line
+  `TP_VIZ_LINE` on: without that limit one late frame meant two frames of groups in the next pass,
+  which was late again (dense songs ran at 30 fps for seconds, whatever a few saved cycles did).
 - Raster engine (`main.s`): per scanline SCX/SCY/BGP/LCDC from 4 page-aligned tables, two
   buffers at $D000/$D400 (`T_SCX..T_LCDC` page offsets). Scenes write the back buffer; the VBlank
   ISR swaps when `hReady` is set (main loop waits for it to clear). The STAT ISR (mode-0 HBlank,

@@ -259,7 +259,7 @@ VizBurst::
     ret
 
 SECTION "viz_kind",ROM0,ALIGN[8]
-VizKind:            ; 1 = envelope register, 2 = note start register, 0 = just store
+VizKind::           ; 1 = envelope register, 2 = note start register, 0 = just store
     FOR REG, $40
         IF REG == $12 || REG == $17 || REG == $21
             db  1

@@ -192,7 +192,9 @@ LogoRaster:
     ld  a,[LogoZoom]
     and a
     jr  nz,.zoom
-    ld  a,c
+    ld  a,c                     ; this buffer has it already? (line 0 differs
+    cp  [hl]                    ; from it after a zoom too)
+    ret z
     FILL LOGO_LINES
     ret
 .zoom
@@ -1627,6 +1629,20 @@ CrackUpdate::
     ld  [RasterStart],a
     call CopperBars
 
+    ; palettes below the logo: always the same, but a fade changes them in the
+    ; buffer: write them while fading, then once more into each buffer
+    ld  hl,CrPalClean
+    ld  a,[FadeLevel]
+    and a
+    jr  z,.no_fade
+    ld  [hl],0
+    jr  .pal
+.no_fade
+    ld  a,[hl]
+    cp  2
+    jp  nc,.pal_done
+    inc [hl]
+.pal
     BACK T_BGP, LOGO_LINES
     ld  a,PAL_NORMAL
     FILL CR_Y - LOGO_LINES
@@ -1636,6 +1652,7 @@ CrackUpdate::
         inc de
         ld  [hl+],a
     ENDR
+.pal_done
 
     ; scroller: 2 px per frame, wavy; reflection ripples
     ld  a,[CrackScroll]
@@ -1908,6 +1925,7 @@ GridPos:      ds 2
 NEXTU
 ; CRACKTRO
 CrackScroll:  ds 1
+CrPalClean:   ds 1              ; buffers with unfaded palettes since the last fade
 CrackWave:    ds 1
 CopPhase:     ds 1
 CharHalf:     ds 1

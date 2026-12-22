@@ -7,6 +7,8 @@
 //   cycles spent at each PC while frames [from, to) run: "PC cycles" lines
 //   GBPROF_TRACE=1: instead, the PCs before the first execution below $0040
 //   GBPROF_TICKS=1: instead, the cycle count of each timer ISR start (music tick)
+//   GBPROF_RANGES=FILE: instead, one line per frame with the cycles spent in each
+//     of FILE's address ranges ("first last" per line, hex) - see drops.py
 #include "gambatte.h"
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +45,13 @@ int main(int argc, char** argv) {
     if (gb.load(argv[1], GB::FORCE_DMG)) { fprintf(stderr, "load failed\n"); return 1; }
     std::vector<uint_least32_t> video(160 * 144), audio(35112 + 2064);
     long frame = 0; unsigned long long clk = 0;
+    struct Range { unsigned a, b; unsigned long long last; }; std::vector<Range> ranges;
+    if (const char* f = getenv("GBPROF_RANGES")) {
+        FILE* in = fopen(f, "r"); unsigned a, b;
+        while (in && fscanf(in, "%x %x", &a, &b) == 2) ranges.push_back({a & 0xffff, b & 0xffff, 0});
+        if (in) fclose(in);
+        if (ranges.empty()) { fprintf(stderr, "no ranges in %s\n", f); return 1; }
+    }
     while (frame < total) {
         pad.state = 0;
         for (auto& e : evs) if (frame >= e.frame && frame < e.frame + 6) pad.state |= e.btn;
@@ -50,7 +59,16 @@ int main(int argc, char** argv) {
         size_t samples = 35112;
         gb.runFor(video.data(), 160, audio.data(), samples);
         clk += samples; frame = clk / 35112;
+        if (g_prof_on && !ranges.empty()) {
+            for (auto& r : ranges) {
+                unsigned long long sum = 0;
+                for (unsigned pc = r.a; pc <= r.b; ++pc) sum += g_prof[pc];
+                printf("%llu ", sum - r.last); r.last = sum;
+            }
+            printf("\n");
+        }
     }
+    if (!ranges.empty()) return 0;
     if (getenv("GBPROF_TICKS")) {
         for (unsigned k = 0; k < g_nticks; ++k) printf("%lu\n", g_ticks[k]);
         return 0;

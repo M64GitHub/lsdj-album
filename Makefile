@@ -195,6 +195,12 @@ prof: $(NAME).gb $(GBPROF)
 	    echo "--- scene $$((i + 1))"; python3 -I tools/gbshot/profreport.py $(W)/prof$$i.txt $(NAME).sym 320 $${TOP:-8}; \
 	done
 
+# frames the main loop finished too late, in each scene: the last picture is
+# shown again (a hitch in scrolling). SONG=2 SECS=140; PEAKS=1: what they spend
+# their time on
+drops: $(NAME).gb $(GBPROF)
+	@python3 -I tools/gbshot/drops.py $(NAME).gb $(NAME).sym $(or $(SCENE),1) $(or $(SONG),1) $(or $(SECS),60)
+
 # each scene for ~60 s: does the ROM write what LSDj wrote, in order, and how
 # far off LSDj's times (tools/gbshot/timing.py)
 timing: $(NAME).gb $(GBSHOT)
@@ -225,4 +231,4 @@ demo: $(NAME).gb $(GBSHOT)
 clean:
 	rm -rf work gen *.gb *.map *.sym
 
-.PHONY: all lsdpack run songs info gbshot gbprof prof timing modelcheck bare demo clean FORCE
+.PHONY: all lsdpack run songs info gbshot gbprof prof drops timing modelcheck bare demo clean FORCE
