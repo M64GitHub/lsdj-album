@@ -119,11 +119,17 @@ StaticFill:
 
 ; The raster interrupt as a display list (both buffers): line a's values hold
 ; until line b, where per-line updates start again (RasterPause; b > a + 1),
-; or until the end of the frame (RasterStop)
+; or until the end of the frame (RasterStop). Line a + 1 stops it too: when the
+; music holds interrupts off at the wrong moment, line a's interrupt comes a
+; line late and its stop was skipped (the raster went on to the next stop, up
+; to 80 lines = a third of the frame)
 RasterStop:
     ld  b,0
 RasterPause:
     ld  l,a
+    call .line
+    inc l
+.line
     ld  h,HIGH(RasterResume)
     ld  [hl],b
     ld  h,HIGH(RASTER_A) + T_LCDC
@@ -143,7 +149,7 @@ VramText:
     ret
 
 ; --- logo -------------------------------------------------------------------
-; Back buffer SCX/SCY for lines 0-63 from LogoX (sway), LogoWob/WobPhase/
+; Back buffer SCX/SCY for lines 0-62 from LogoX (sway), LogoWob/WobPhase/
 ; WobStep (tech-tech: a sine across the lines), LogoY (SCY offset, <= 0: the
 ; logo moves down; up would show the song name's rows) and LogoZoom
 ; (vertical stretch 0-7). Without tech-tech or zoom all logo lines are alike:
@@ -790,24 +796,24 @@ ScopeInit::
     ld  hl,SCRN_ROW (SQ_ROW2 + 2) + 3
     ld  b,ScopeLabelsEnd - ScopeLabels2
     call VramText
-    ld  hl,T_SCX * 256 + (SQ_ROW1 + 2) * 8
-    ld  b,8
+    ld  hl,T_SCX * 256 + (SQ_ROW1 + 2) * 8 - 1
+    ld  b,9
     ld  a,-4 & 255
     call StaticFill
-    ld  hl,T_SCX * 256 + (SQ_ROW2 + 2) * 8
-    ld  b,8
+    ld  hl,T_SCX * 256 + (SQ_ROW2 + 2) * 8 - 1
+    ld  b,9
     ld  a,-4 & 255
     call StaticFill
-    ld  a,64                    ; display list: 64, labels 96-103, 104, labels 128-135, 136
-    ld  b,(SQ_ROW1 + 2) * 8
+    ld  a,LOGO_LINES            ; display list: 63, labels 95-103, 104, labels 127-135, 136
+    ld  b,(SQ_ROW1 + 2) * 8 - 1 ; (from the black line above them, see LOGO_LINES)
     call RasterPause
-    ld  a,(SQ_ROW1 + 2) * 8
+    ld  a,(SQ_ROW1 + 2) * 8 - 1
     ld  b,(SQ_ROW1 + 3) * 8
     call RasterPause
     ld  a,(SQ_ROW1 + 3) * 8
-    ld  b,(SQ_ROW2 + 2) * 8
+    ld  b,(SQ_ROW2 + 2) * 8 - 1
     call RasterPause
-    ld  a,(SQ_ROW2 + 2) * 8
+    ld  a,(SQ_ROW2 + 2) * 8 - 1
     ld  b,(SQ_ROW2 + 3) * 8
     call RasterPause
     ld  a,(SQ_ROW2 + 3) * 8
@@ -982,7 +988,7 @@ SpectrumInit::
     ld  hl,T_SCY * 256 + 120
     ld  bc,24
     call StaticLines
-    ld  a,64                    ; display list: 64, 72, 86, 102, 120-143
+    ld  a,LOGO_LINES            ; display list: 63, 72, 86, 102, 120-143
     ld  b,72
     call RasterPause
     ld  a,72
@@ -1233,7 +1239,7 @@ SpecBars:
     jr  nz,.bar
     ret
 
-; half the bars per frame into BarBuf (rows 9-14 x 20 columns)
+; half the bars per frame into BarBuf (20 bars x their 6 tiles, map rows 9-14)
 SpecRender:
     ld  a,[Frame]
     and 1
@@ -1265,14 +1271,14 @@ SpecRender:
     add hl,de
     ld  d,h
     ld  e,l
-    ld  hl,BarBuf + (BAR_ROWS - 1) * BARS
-    add hl,bc
-    ld  bc,-BARS
+    ld  hl,BarBuf + BAR_ROWS - 1
+    REPT BAR_ROWS
+        add hl,bc
+    ENDR
     REPT BAR_ROWS
         ld  a,[de]
         inc de
-        ld  [hl],a
-        add hl,bc
+        ld  [hl-],a
     ENDR
     pop de
     ; peak: in row peak / 8 from the bottom, tile + peak % 8 + 1
@@ -1289,13 +1295,11 @@ SpecRender:
     ld  a,BAR_ROWS - 1
     sub c                       ; row from the top
     ld  c,a
-    add a
-    add a
-    add c
-    add a
-    add a                       ; * 20
-    ld  c,a
     ld  a,[SpecX]
+    add a
+    ld  d,a
+    add a
+    add d                       ; * 6
     add c
     ld  hl,BarBuf
     add l
@@ -1315,57 +1319,67 @@ SpecRender:
     ld  [SpecDirty],a
     ret
 
-; VBlank: the half drawn last frame (6 rows x 10 tiles)
+; VBlank: up to half the bars, going on after the last one copied. Bar by bar:
+; in dense songs VBlank runs out, and bars copied row by row were torn (or their
+; bottom rows never came)
 SpectrumVBlank::
     ld  a,[SpecDirty]
     and a
     ret z
     xor a
     ld  [SpecDirty],a
-    ld  c,BAR_ROWS              ; half the bars = 6 of the 12 half rows, always
-.row                            ; going on where the last copy stopped
-    ld  a,[SpecSeg]
-    ld  e,a
-    inc a
-    cp  2 * BAR_ROWS
-    jr  c,.seg
+    ld  a,[SpecBar]
+    cp  BARS
+    jr  c,.start
     xor a
-.seg
-    ld  [SpecSeg],a
-    ld  a,e
-    add a
-    add a
-    add LOW(SpecSegs)
-    ld  l,a
-    adc HIGH(SpecSegs)
-    sub l
-    ld  h,a
-    ld  a,[hl+]                 ; de = in the map, hl = in BarBuf
+.start
     ld  e,a
-    ld  a,[hl+]
+    ASSERT HIGH(SCRN_ROW 9) == HIGH(SCRN_ROW (9 + BAR_ROWS - 1) + BARS)
+    add LOW(SCRN_ROW 9)
+    ld  l,a                     ; hl = the bar's top tile in the map
+    ld  h,HIGH(SCRN_ROW 9)
+    ld  a,e
+    add BARS / 2
+    cp  BARS
+    jr  c,.end
+    ld  a,BARS
+.end
+    add LOW(SCRN_ROW 9)
+    ldh [hSpecEnd],a            ; l after the last bar
+    ld  a,e                     ; de = BarBuf + 6 * bar
+    add a
     ld  d,a
-    ld  a,[hl+]
-    ld  h,[hl]
+    add a
+    add d
+    add LOW(BarBuf)
+    ld  e,a
+    adc HIGH(BarBuf)
+    sub e
+    ld  d,a
+    ld  bc,32
+.bar
+    REPT BAR_ROWS - 1
+        ld  a,[de]
+        inc de
+        ld  [hl],a
+        add hl,bc
+    ENDR
+    ld  a,[de]
+    inc de
+    ld  [hl],a
+    ld  a,l                     ; the next bar's top tile
+    sub (BAR_ROWS - 1) * 32 - 1
     ld  l,a
-    REPT BARS / 2
-        ld  a,[hl+]
-        ld  [de],a
-        inc e
-    ENDR
-    dec c
-    ret z
-    VBLANK_WINDOW .later
-    jr  .row
-.later                          ; VBlank is over: the rest next frame
-    ld  a,1
-    ld  [SpecDirty],a
+    ldh a,[hSpecEnd]
+    cp  l
+    jr  z,.done
+    VBLANK_WINDOW .done         ; (a music tick may run between bars)
+    jr  .bar
+.done
+    ld  a,l
+    sub LOW(SCRN_ROW 9)
+    ld  [SpecBar],a
     ret
-
-SpecSegs:                       ; half rows: left 0-5, right 6-11
-    FOR SEG, 2 * BAR_ROWS
-        dw  SCRN_ROW (9 + SEG % BAR_ROWS) + SEG / BAR_ROWS * (BARS / 2)
-        dw  BarBuf + SEG % BAR_ROWS * BARS + SEG / BAR_ROWS * (BARS / 2)
-    ENDR
 
 BarRows:                        ; per height 0..48: tiles of the 6 rows, bottom first
     FOR BH, 49
@@ -1409,7 +1423,7 @@ SunsetInit::
     ld  bc,9 * 32
     call VramCopy
     UI_BANK SinTab
-    ld  a,64                    ; display list: 64, 94, 98-143
+    ld  a,LOGO_LINES            ; display list: 63, 94, 98-143
     ld  b,94
     call RasterPause
     ld  a,94
@@ -1618,7 +1632,7 @@ CrackInit::
     ld  hl,T_SCY * 256 + CR_Y
     ld  bc,CrackScyEnd - CrackScy
     call StaticLines
-    ld  a,LOGO_LINES            ; display list: 1-64, 104-142
+    ld  a,LOGO_LINES            ; display list: 1-63, 104-142
     ld  b,CR_Y
     call RasterPause
     ld  a,CR_Y + 38
@@ -1778,7 +1792,7 @@ CrackVBlank::
     ld  [hl],a
     ret
 
-; copper bars: palettes for lines 0-63, colour 0 lit where a bar is (the
+; copper bars: palettes for lines 0-62, colour 0 lit where a bar is (the
 ; brightest bar wins: a smaller palette value)
 CopperBars:
     BACK T_BGP, 0
@@ -1938,7 +1952,7 @@ NEXTU
 SpecH:        ds BARS
 SpecP:        ds BARS
 SpecHold:     ds BARS
-SpecSeg:      ds 1              ; VBlank copy: next half row, 0-11
+SpecBar:      ds 1              ; VBlank copy: next bar (20 = 0)
 SpecX:        ds 1
 SpecN:        ds 1
 SpecDirty:    ds 1
@@ -1968,4 +1982,5 @@ SECTION "spec_targets", WRAMX, ALIGN[8]
 SpecT:        ds BARS           ; SPECTRUM: target height per band
 
 SECTION "star_steps", HRAM
+hSpecEnd:     ds 1
 hStarStep:    ds 4              ; pixels per frame for each star layer

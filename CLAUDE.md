@@ -121,14 +121,18 @@ get dropped (the table buffers just repeat a frame, visible as a hitch in scroll
 - Never let a table value turn the LCD off: LCDC entries keep bit 7; a late raster IRQ writes
   the *next* line's values (that's why the resume line lives in `RasterResume`, not in a table).
 - `LogoY` ≤ 0 (the logo may move down, not up: up shows the name row's top in lines 56-63).
-  Logo effects only touch lines 0-63; line 64+ belongs to the scene.
+  Logo effects only touch lines 0-62 (`LOGO_LINES`); the switch to the scene is on line 63, black
+  below the logo. The player holds interrupts off for up to ~50 M-cycles, so any raster line can come
+  one line late: put changes on a line where that doesn't show (on line 64 the song name flickered).
 - Values on lines inside a paused run must equal the run's first line (scenes write them anyway).
+  `LCDC_STOP` + `RasterResume` go on two lines (a, a + 1): with one, a late interrupt skipped the stop
+  and the raster ran on to the next one (up to 80 lines = a third of the frame: late frames at 50 % idle).
 - No timer overflow may be lost (`make timing`: drift must stay ~0, writes all identical).
   Rules that keep it so: IF is never read-modify-written blindly (`DROP_STAT_IRQ` lets a due
   TIMA overflow happen first, or its request is wiped); the VBlank ISR keeps interrupts off only
   for swap, line 0, STAT setup and OAM DMA; VRAM copies open `VBLANK_WINDOW`s between rows and
-  give up when VBlank is over and go on with the next row the next time (starting over, the last
-  rows never came in dense songs); `LevelsVBlank` blocks one channel at a time. Raster
+  give up when VBlank is over and go on from there the next time (starting over, the last rows never
+  came in dense songs), in pieces that are right on their own (a meter, a whole bar: rows tore them); `LevelsVBlank` blocks one channel at a time. Raster
   scenes still delay groups (scene 5: a few % > 2000 cycles, at LY 16-63 and 112-153).
 - The VBlank ISR sets line 0's registers every frame, also when it doesn't swap (late frame):
   the raster may have stopped early with other values (CRACKTRO showed scroller tiles on line 0).

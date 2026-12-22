@@ -41,7 +41,10 @@ DEF PAL_NORMAL EQU %00011011    ; colour index i -> shade 3 - i (0 = black)
 DEF PAL_BLACK  EQU $FF
 
 ; --- screen layout ---
-DEF LOGO_LINES EQU 64           ; lines 0-63 use the logo tiles (LCDC_LOGO)
+; Lines 0-62 are the logo's (its tiles: LCDC_LOGO, sway, bands). The switch to the
+; scene is on line 63, black below the logo: when the music holds interrupts off,
+; it comes a line late, and on line 64 that showed (the top of the song name).
+DEF LOGO_LINES EQU 63
 DEF NAME_ROW   EQU 8            ; song name line: map row 8 = lines 64-71
 DEF NAME_COL   EQU 1
 DEF NAME_LEN   EQU 18           ; 8 name + 5 blank + "NN/MM"

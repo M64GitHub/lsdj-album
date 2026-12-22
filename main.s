@@ -11,7 +11,7 @@
 ;   The LCD STAT interrupt fires at the start of each HBlank and writes the
 ;   values for the next line. Two table buffers: scenes write the back buffer,
 ;   the VBlank interrupt swaps them once a frame is complete.
-; - Tiles. Lines 0-63 show BG tiles from $8000 (block 0: the logo), the rest
+; - Tiles. Lines 0-62 show BG tiles from $8000 (block 0: the logo), the rest
 ;   from $8800/$9000 (block 2: up to 127 tiles per scene, plus the free part of
 ;   block 1). Block 1 holds the font and the sprite tiles.
 ; - Sprites (stars) go behind the background: they show only on colour 0, the
@@ -648,7 +648,7 @@ EnterScene:
     ldh [hSceneVBlank + 2],a
     ret
 
-; both table buffers: SCX = SCY = 0, LCDC: logo tiles for lines 0-63
+; both table buffers: SCX = SCY = 0, LCDC: logo tiles for lines 0-62
 ; (BGP is left alone: the screen stays dark until the scene draws it)
 RasterDefaults:
     FOR BUF, 2
@@ -701,9 +701,11 @@ MACRO LOGO_BAND ; first line, shades, end line
     ld  a,[hl]
     and ~LCDC_STOP
     or  b
-    ld  [hl],a
+    ld  [hl+],a
+    ld  [hl],a                  ; (the next line too: see RasterPause)
     ld  a,\3
     ld  [RasterResume + (\1)],a   ; (read only on a line with LCDC_STOP)
+    ld  [RasterResume + (\1) + 1],a
 ENDM
 LogoBands:
     ld  b,0
